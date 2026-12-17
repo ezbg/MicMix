@@ -845,6 +845,26 @@ static bool looksLikeOurs(const std::string& mode) {
     return t <= -99.0;
 }
 
+// keeps only type / auto_threshold / threshold / delay (the shortcut key name can't round-trip)
+static std::string jsonScalar(const std::string& j, const char* key) {
+    std::string k = std::string("\"") + key + "\":";
+    size_t p = j.find(k); if (p == std::string::npos) return "";
+    p += k.size(); size_t e = p;
+    while (e < j.size() && j[e] != ',' && j[e] != '}') e++;
+    return j.substr(p, e - p);
+}
+static std::string minimalMode(const std::string& saved) {
+    if (saved.empty() || looksLikeOurs(saved)) return "{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":true}";
+    std::string type = jsonScalar(saved, "type"), at = jsonScalar(saved, "auto_threshold"),
+                th = jsonScalar(saved, "threshold"), dl = jsonScalar(saved, "delay");
+    if (type.empty()) type = "\"VOICE_ACTIVITY\"";
+    std::string m = "{\"type\":" + type;
+    if (!at.empty()) m += ",\"auto_threshold\":" + at;
+    if (!th.empty()) m += ",\"threshold\":" + th;
+    if (!dl.empty()) m += ",\"delay\":" + dl;
+    return m + "}";
+}
+
 // returns the JSON object that follows "key": (balanced braces), or ""
 static std::string jsonObj(const std::string& j, const std::string& key) {
     size_t p = j.find("\"" + key + "\"");
@@ -1023,16 +1043,15 @@ private:
     // writes back exactly what was saved before opening the mic
     void restore() {
         if (regGet(L"DiscordRestorePending") != L"1") return;
-        std::string mode = narrow(regGet(L"DiscordSavedMode"));
-        if (mode.empty() || looksLikeOurs(mode)) mode = "{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":true}";
+        std::string mode = minimalMode(narrow(regGet(L"DiscordSavedMode")));
         std::string reply;
         bool ok = command("SET_VOICE_SETTINGS", "{\"mode\":" + mode + "}", reply, 5000);
         dlog(std::string("restore SET ") + (ok ? "ok: " : "FAILED: ") + clip(mode) + " -> " + clip(reply));
         std::string check;
         if (command("GET_VOICE_SETTINGS", "{}", check, 5000)) dlog("after restore Discord has: " + clip(jsonObj(jsonObj(check, "data"), "mode")));
         else dlog("verify GET failed: " + clip(check));
-        if (ok) regSet(L"DiscordRestorePending", L"0");
-        else lastError = "restore: " + reply.substr(0, 200);
+        if (ok || reply.find("\"code\":4000") != std::string::npos) regSet(L"DiscordRestorePending", L"0");
+        if (!ok) lastError = "restore: " + reply.substr(0, 200);
     }
 };
 
