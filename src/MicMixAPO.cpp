@@ -743,6 +743,83 @@ static void preciseSleep(HANDLE timer, double ms) {
     else Sleep((DWORD)std::max(1.0, ms));
 }
 
+
+// ---------------------------------------------------------------- test recorder
+// Touch C:\ProgramData\MicMix\record.request: the helper records 20 s of
+//  - rec_mic.wav   : the microphone exactly as apps (Discord) receive it, after Equalizer APO
+//  - rec_music.wav : the music reference captured at the source (after loudness normalisation, before volume/ducking)
+static const wchar_t* kRecReq = L"C:\\ProgramData\\MicMix\\record.request";
+static std::atomic<bool> g_recMusic{false};
+static std::atomic<bool> g_recBusy{false};
+static std::mutex g_recLock;
+static std::vector<float> g_recMusicBuf;
+
+static void writeWavFloat(const wchar_t* path, const std::vector<float>& d, int ch) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    uint32_t dataBytes = (uint32_t)(d.size() * sizeof(float));
+    struct { char riff[4]; uint32_t size; char wave[4]; char fmt[4]; uint32_t fmtSize; uint16_t tag, channels; uint32_t rate, bytesPerSec; uint16_t align, bits, cb; char fact[4]; uint32_t factSize, frames; char data[4]; uint32_t dataSize; } h;
+    memcpy(h.riff, "RIFF", 4); memcpy(h.wave, "WAVE", 4); memcpy(h.fmt, "fmt ", 4); memcpy(h.fact, "fact", 4); memcpy(h.data, "data", 4);
+    h.fmtSize = 18; h.tag = 3; h.channels = (uint16_t)ch; h.rate = SR; h.bytesPerSec = SR * 4 * ch; h.align = (uint16_t)(4 * ch); h.bits = 32; h.cb = 0;
+    h.factSize = 4; h.frames = (uint32_t)(d.size() / ch); h.dataSize = dataBytes;
+    h.size = 4 + (8 + 18) + (8 + 4) + (8 + dataBytes);
+    DWORD w;
+    WriteFile(f, &h, sizeof(h), &w, nullptr);
+    WriteFile(f, d.data(), dataBytes, &w, nullptr);
+    CloseHandle(f);
+}
+
+static void recordSession() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::vector<float> mic;
+    IMMDeviceEnumerator* en = nullptr;
+    IMMDevice* dev = nullptr;
+    IAudioClient* ac = nullptr;
+    IAudioCaptureClient* cap = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en);
+    if (SUCCEEDED(hr)) hr = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+    if (SUCCEEDED(hr)) hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac);
+    if (SUCCEEDED(hr)) {
+        WAVEFORMATEX wf = {};
+        wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT; wf.nChannels = 1; wf.nSamplesPerSec = SR;
+        wf.wBitsPerSample = 32; wf.nBlockAlign = 4; wf.nAvgBytesPerSec = SR * 4;
+        hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                            10000000, 0, &wf, nullptr);
+    }
+    if (SUCCEEDED(hr)) hr = ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cap);
+    if (SUCCEEDED(hr)) {
+        { std::lock_guard<std::mutex> g(g_recLock); g_recMusicBuf.clear(); g_recMusicBuf.reserve(SR * 2 * 21); }
+        hr = ac->Start();
+        g_recMusic = true;
+        const size_t want = SR * 20;
+        while (SUCCEEDED(hr) && mic.size() < want) {
+            UINT32 pk = 0;
+            while (SUCCEEDED(hr = cap->GetNextPacketSize(&pk)) && pk > 0) {
+                BYTE* d = nullptr; UINT32 fr = 0; DWORD fl = 0;
+                hr = cap->GetBuffer(&d, &fr, &fl, nullptr, nullptr);
+                if (FAILED(hr)) break;
+                const float* x = (const float*)d;
+                for (UINT32 i = 0; i < fr; i++) mic.push_back((fl & AUDCLNT_BUFFERFLAGS_SILENT) ? 0.f : x[i]);
+                cap->ReleaseBuffer(fr);
+            }
+            Sleep(5);
+        }
+        g_recMusic = false;
+        ac->Stop();
+    }
+    std::vector<float> music;
+    { std::lock_guard<std::mutex> g(g_recLock); music.swap(g_recMusicBuf); }
+    writeWavFloat(L"C:\\ProgramData\\MicMix\\rec_mic.wav", mic, 1);
+    writeWavFloat(L"C:\\ProgramData\\MicMix\\rec_music.wav", music, 2);
+    char msg[160];
+    snprintf(msg, sizeof(msg), "hr=0x%08lX mic_frames=%zu music_frames=%zu\r\n", (unsigned long)hr, mic.size(), music.size() / 2);
+    HANDLE f = CreateFileW(L"C:\\ProgramData\\MicMix\\rec_done.txt", GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(f, msg, (DWORD)strlen(msg), &w, nullptr); CloseHandle(f); }
+    SafeRelease(cap); SafeRelease(ac); SafeRelease(dev); SafeRelease(en);
+    CoUninitialize();
+    g_recBusy = false;
+}
+
 // Audio thread: pulls app audio, mixes it on a steady clock and hands it to the plugin.
 // Runs with MMCSS "Pro Audio" priority and never does anything slow (no scans, no COM activation).
 struct HelperShared {
@@ -817,6 +894,10 @@ static void audioThread(HelperShared* hs) {
             mix.assign(n * 2, 0.f);
             for (auto& sp : local) if (!sp->dead) sp->el.pullAdd(mix.data(), n);
             norm.process(mix.data(), n);
+            if (g_recMusic) {
+                std::lock_guard<std::mutex> g(g_recLock);
+                if (g_recMusicBuf.size() < (size_t)SR * 2 * 21) g_recMusicBuf.insert(g_recMusicBuf.end(), mix.begin(), mix.end());
+            }
             float vol = sh->volume, pk = 0.f;
             LONG64 w = sh->writePos;
             for (size_t k = 0; k < n; k++) {
@@ -926,6 +1007,12 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
 
         if (now - lastIni >= 200) {
             lastIni = now;
+            if (!g_recBusy && GetFileAttributesW(kRecReq) != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileW(kRecReq);
+                DeleteFileW(L"C:\\ProgramData\\MicMix\\rec_done.txt");
+                g_recBusy = true;
+                std::thread(recordSession).detach();
+            }
             WIN32_FILE_ATTRIBUTE_DATA fa;
             if (GetFileAttributesExW(kIni, GetFileExInfoStandard, &fa) &&
                 CompareFileTime(&fa.ftLastWriteTime, &iniTime) != 0) {
