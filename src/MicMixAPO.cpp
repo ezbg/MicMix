@@ -537,7 +537,7 @@ public:
         if (used > SincTable::HALF + 2) dropFront(used - SincTable::HALF - 1);
     }
 private:
-    static constexpr double kTarget = SR * 0.05; // 50 ms cushion
+    static constexpr double kTarget = SR * 0.02; // 20 ms cushion
     std::vector<float> buf_;
     double pos_ = 0.0, ratio_ = 1.0, fillAvg_ = kTarget;
     float gain_ = 0.f, last_[2] = {0.f, 0.f};
@@ -1520,7 +1520,7 @@ struct Plugin {
         const bool on = alive(&sh->helperTick) && sh->enabled;
         const uint32_t cap = sh->capFrames;
         const double src = sh->sampleRate ? (double)sh->sampleRate : 48000.0;
-        const double target = src * 0.06;                      // 60 ms cushion
+        const double target = src * 0.025;                     // 25 ms cushion
         const LONG64 w = InterlockedCompareExchange64(&sh->writePos, 0, 0);
 
         if (on) {
