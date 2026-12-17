@@ -144,7 +144,7 @@ public:
             sh->version = 2;
             sh->sampleRate = SR;
             sh->capFrames = CAP_FRAMES;
-            sh->volume = 0.35f;
+            sh->volume = 1.0f;
             sh->magic = MM_MAGIC2;
         }
         if (sh->magic != MM_MAGIC2) { close(); return false; }
@@ -169,7 +169,7 @@ static bool alive(volatile LONG64* tick) {
 // =============================================================== settings (ini in ProgramData)
 struct Settings {
     bool enabled = false;
-    int volume = 35;
+    int volume = 100;
     bool whitelistMode = true;
     std::vector<std::wstring> white{L"brave.exe"};
     std::vector<std::wstring> black{L"discord.exe"};
@@ -201,7 +201,7 @@ static std::wstring iniGet(const wchar_t* k, const wchar_t* def) {
 static Settings loadSettings() {
     Settings s;
     s.enabled = iniGet(L"enabled", L"0") == L"1";
-    s.volume = _wtoi(iniGet(L"volume", L"35").c_str());
+    s.volume = _wtoi(iniGet(L"level", L"100").c_str());
     s.whitelistMode = iniGet(L"mode", L"whitelist") != L"blacklist";
     s.white = splitList(iniGet(L"whitelist", L"brave.exe"));
     s.black = splitList(iniGet(L"blacklist", L"discord.exe"));
@@ -209,7 +209,7 @@ static Settings loadSettings() {
 }
 static void saveSettings(const Settings& s) {
     WritePrivateProfileStringW(L"MicMix", L"enabled", s.enabled ? L"1" : L"0", kIni);
-    WritePrivateProfileStringW(L"MicMix", L"volume", std::to_wstring(s.volume).c_str(), kIni);
+    WritePrivateProfileStringW(L"MicMix", L"level", std::to_wstring(s.volume).c_str(), kIni);
     WritePrivateProfileStringW(L"MicMix", L"mode", s.whitelistMode ? L"whitelist" : L"blacklist", kIni);
     WritePrivateProfileStringW(L"MicMix", L"whitelist", joinList(s.white).c_str(), kIni);
     WritePrivateProfileStringW(L"MicMix", L"blacklist", joinList(s.black).c_str(), kIni);
@@ -454,6 +454,46 @@ static inline float softClip(float x) {
     float y = t + (1.f - t) * std::tanh((a - t) / (1.f - t));
     return x < 0 ? -y : y;
 }
+
+
+// Automatic loudness normalisation (ITU-R BS.1770 K-weighting, ~400 ms momentary loudness).
+// Keeps the music bed at a constant perceived level whatever the track's mastering.
+class LoudnessNormalizer {
+public:
+    static constexpr double kTargetLufs = -26.0;   // background music level under a voice (~ -18 LUFS)
+    float gainDb = 0.f;
+    float loudness = -70.f;
+    void process(float* st, size_t frames) {
+        const double a = 1.0 - std::exp(-1.0 / (0.4 * SR));            // 400 ms integration
+        const double up = 1.0 - std::exp(-1.0 / (2.5 * SR));           // gain rises slowly (2.5 s)
+        const double down = 1.0 - std::exp(-1.0 / (0.25 * SR));        // and falls fast (250 ms) on loud parts
+        for (size_t i = 0; i < frames; i++) {
+            double ms = 0;
+            for (int c = 0; c < 2; c++) {
+                double x = st[i * 2 + c];
+                double y1 = 1.53512485958697 * x + z1_[c][0];
+                z1_[c][0] = -2.69169618940638 * x - (-1.69065929318241) * y1 + z1_[c][1];
+                z1_[c][1] = 1.19839281085285 * x - 0.73248077421585 * y1;
+                double y2 = y1 + z2_[c][0];
+                z2_[c][0] = -2.0 * y1 - (-1.99004745483398) * y2 + z2_[c][1];
+                z2_[c][1] = y1 - 0.99007225036621 * y2;
+                ms += y2 * y2;
+            }
+            ms_ += (ms - ms_) * a;
+            double lufs = -0.691 + 10.0 * std::log10(ms_ + 1e-12);
+            loudness = (float)lufs;
+            if (lufs > -55.0) { // only adapt while music actually plays
+                double want = std::max(-30.0, std::min(12.0, kTargetLufs - lufs));
+                gainDb += (float)((want - gainDb) * (want < gainDb ? down : up));
+            }
+            float g = (float)std::pow(10.0, gainDb / 20.0);
+            st[i * 2] *= g;
+            st[i * 2 + 1] *= g;
+        }
+    }
+private:
+    double z1_[2][2] = {{0, 0}, {0, 0}}, z2_[2][2] = {{0, 0}, {0, 0}}, ms_ = 0;
+};
 
 // Elastic buffer between an app's audio clock and ours.
 // Cubic resampling + slow drift correction (max 0.2 %, about 3 cents: inaudible),
@@ -711,6 +751,7 @@ static void audioThread(HelperShared* hs) {
     double produced = 0.0;
     float peakHold = 0.f;
     LARGE_INTEGER lastLoop = t0;
+    LoudnessNormalizer norm;
 
     while (!hs->quit) {
         { std::lock_guard<std::mutex> g(hs->lock); local = hs->srcs; }
@@ -752,6 +793,7 @@ static void audioThread(HelperShared* hs) {
         if (n > 0) {
             mix.assign(n * 2, 0.f);
             for (auto& sp : local) if (!sp->dead) sp->el.pullAdd(mix.data(), n);
+            norm.process(mix.data(), n);
             float vol = sh->volume, pk = 0.f;
             LONG64 w = sh->writePos;
             for (size_t k = 0; k < n; k++) {
@@ -1150,7 +1192,7 @@ struct Panel {
 
             // title
             ui::text(g, L"MicMix", rTitle, fTitle, ui::TEXT);
-            ui::text(g, L"Music into your mic", rTitle, fSmall, ui::SUB, Gdiplus::StringAlignmentFar);
+            ui::text(g, L"Auto-levelled, ducks when you talk", rTitle, fSmall, ui::SUB, Gdiplus::StringAlignmentFar);
 
             // big ON/OFF switch
             ui::fillRound(g, rToggle, 14, st.enabled ? ui::ON : ui::CARD);
@@ -1429,8 +1471,8 @@ struct Plugin {
     int64_t retry = 0;
     Panel* panel = nullptr;
     // smart gate: open on voice or on music, closed = true digital silence
-    float voiceEnv = 0.f, musicEnv = 0.f, gate = 0.f;
-    int64_t hold = 0;
+    float voiceEnv = 0.f, musicEnv = 0.f, gate = 0.f, duck = 1.f;
+    int64_t hold = 0, duckHold = 0;
 
     void process(float** in, float** out, int32_t n) {
         if (in[0] != out[0]) memcpy(out[0], in[0], sizeof(float) * n);
@@ -1494,6 +1536,11 @@ struct Plugin {
         const int64_t holdLen = (int64_t)(0.4 * sr);                      // stays open 400 ms after the last sound
         const float voiceThr = 0.0018f;                                   // -55 dBFS
         const float musicThr = 0.0003f;                                   // -70 dBFS
+        const float duckThr = 0.008f;                                     // voice above -42 dBFS ducks the music
+        const float duckDepth = 0.4f;                                     // -8 dB
+        const int64_t duckHoldLen = (int64_t)(0.3 * sr);
+        const float dAtk = (float)(1.0 - std::exp(-1.0 / (0.04 * sr)));  // duck in 40 ms
+        const float dRel = (float)(1.0 - std::exp(-1.0 / (0.6 * sr)));   // recover in 600 ms
 
         float* o = out[0];
         for (int32_t i = 0; i < n; i++) {
@@ -1516,10 +1563,15 @@ struct Plugin {
             } else {
                 gain *= gOut;
             }
-            music = last * gain;
-
             float voice = o[i];
             voiceEnv = std::max(std::fabs(voice), voiceEnv * envRel);
+            // ducking: music dips 8 dB while you talk, comes back smoothly
+            if (voiceEnv > duckThr) duckHold = duckHoldLen;
+            else if (duckHold > 0) duckHold--;
+            float dt = duckHold > 0 ? duckDepth : 1.f;
+            duck += (dt - duck) * (dt < duck ? dAtk : dRel);
+            music = last * gain * duck;
+
             musicEnv = std::max(std::fabs(music), musicEnv * envRel);
             if (voiceEnv > voiceThr || musicEnv > musicThr) hold = holdLen;
             else if (hold > 0) hold--;
