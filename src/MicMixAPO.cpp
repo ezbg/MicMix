@@ -49,6 +49,9 @@ typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
 #include <vector>
 #include <set>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <atomic>
 #include <algorithm>
 #include <cwctype>
 #include <shellapi.h>
@@ -452,7 +455,7 @@ class Elastic {
 public:
     void push(const float* st, size_t frames) {
         buf_.insert(buf_.end(), st, st + frames * 2);
-        if (fill() > SR * 0.25) dropFront((size_t)(fill() - kTarget)); // way too far behind: catch up once
+        if (fill() > SR * 0.4) dropFront((size_t)(fill() - kTarget)); // way too far behind: catch up once
     }
     double fill() const { return (double)(buf_.size() / 2) - pos_; }
     void pullAdd(float* out, size_t n) {
@@ -483,7 +486,7 @@ public:
         if (used > SincTable::HALF + 2) dropFront(used - SincTable::HALF - 1);
     }
 private:
-    static constexpr double kTarget = SR * 0.03; // 30 ms cushion
+    static constexpr double kTarget = SR * 0.05; // 50 ms cushion
     std::vector<float> buf_;
     double pos_ = 0.0, ratio_ = 1.0, fillAvg_ = kTarget;
     float gain_ = 0.f, last_[2] = {0.f, 0.f};
@@ -567,6 +570,7 @@ struct Source {
     IAudioCaptureClient* cap = nullptr;
     HANDLE evt = nullptr;
     bool isFloat = false;
+    std::atomic<bool> dead{false};
     Elastic el;
     ~Source() {
         if (client) client->Stop();
@@ -658,11 +662,97 @@ static void killOtherHelpers() {
     }
 }
 
+// Audio thread: pulls app audio, mixes it on a steady clock and hands it to the plugin.
+// Runs with MMCSS "Pro Audio" priority and never does anything slow (no scans, no COM activation).
+struct HelperShared {
+    std::mutex lock;
+    std::vector<std::shared_ptr<Source>> srcs;
+    std::atomic<bool> quit{false};
+    MMShared* sh = nullptr;
+};
+
+static void audioThread(HelperShared* hs) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HANDLE avrt = nullptr;
+    typedef HANDLE(WINAPI * AvSetFn)(LPCWSTR, LPDWORD);
+    HMODULE av = LoadLibraryW(L"avrt.dll");
+    if (av) {
+        auto fn = (AvSetFn)GetProcAddress(av, "AvSetMmThreadCharacteristicsW");
+        DWORD idx = 0;
+        if (fn) avrt = fn(L"Pro Audio", &idx);
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+    MMShared* sh = hs->sh;
+    std::vector<float> conv, mix;
+    std::vector<std::shared_ptr<Source>> local;
+    LARGE_INTEGER freq, t0;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    double produced = 0.0;
+    float peakHold = 0.f;
+
+    while (!hs->quit) {
+        { std::lock_guard<std::mutex> g(hs->lock); local = hs->srcs; }
+
+        for (auto& sp : local) {
+            Source& s = *sp;
+            if (s.dead) continue;
+            UINT32 pk = 0;
+            HRESULT hr = S_OK;
+            while (SUCCEEDED(hr = s.cap->GetNextPacketSize(&pk)) && pk > 0) {
+                BYTE* d = nullptr; UINT32 fr = 0; DWORD fl = 0;
+                hr = s.cap->GetBuffer(&d, &fr, &fl, nullptr, nullptr);
+                if (FAILED(hr)) break;
+                conv.assign((size_t)fr * 2, 0.f);
+                if (!(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                    if (s.isFloat) memcpy(conv.data(), d, conv.size() * sizeof(float));
+                    else { const int16_t* p = (const int16_t*)d; for (size_t k = 0; k < conv.size(); k++) conv[k] = p[k] / 32768.f; }
+                }
+                s.el.push(conv.data(), fr);
+                s.cap->ReleaseBuffer(fr);
+            }
+            if (FAILED(hr)) s.dead = true;
+        }
+
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        double due = (double)(t.QuadPart - t0.QuadPart) * SR / (double)freq.QuadPart - produced;
+        if (due > SR / 5) { produced += due - SR / 100; due = SR / 100; } // after a long stall (sleep/hibernate)
+        size_t n = (size_t)due;
+        if (n > 0) {
+            mix.assign(n * 2, 0.f);
+            for (auto& sp : local) if (!sp->dead) sp->el.pullAdd(mix.data(), n);
+            float vol = sh->volume, pk = 0.f;
+            LONG64 w = sh->writePos;
+            for (size_t k = 0; k < n; k++) {
+                size_t idx = (size_t)((w + (LONG64)k) % CAP_FRAMES) * 2;
+                sh->data[idx] = mix[k * 2];
+                sh->data[idx + 1] = mix[k * 2 + 1];
+                pk = std::max(pk, std::fabs(0.5f * (mix[k * 2] + mix[k * 2 + 1])) * vol);
+            }
+            InterlockedExchange64(&sh->writePos, w + (LONG64)n);
+            produced += (double)n;
+            peakHold = std::max(pk, peakHold * 0.9f);
+            sh->peak = peakHold;
+        }
+        InterlockedExchange64(&sh->helperTick, (LONG64)GetTickCount64());
+        local.clear();
+        Sleep(2);
+    }
+    if (avrt && av) {
+        typedef BOOL(WINAPI * AvRevertFn)(HANDLE);
+        auto rv = (AvRevertFn)GetProcAddress(av, "AvRevertMmThreadCharacteristics");
+        if (rv) rv(avrt);
+    }
+    CoUninitialize();
+}
+
 extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPSTR, int) {
     killOtherHelpers();
     HANDLE mx = CreateMutexW(nullptr, TRUE, kHelperMutex);
     if (GetLastError() == ERROR_ALREADY_EXISTS) { if (mx) CloseHandle(mx); return; }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     gdipInit();
     timeBeginPeriod(1);
 
@@ -680,17 +770,16 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
     while (!buf.open(true, true)) Sleep(2000);
 
     Settings st = loadSettings();
+    InterlockedExchange(&buf.sh->enabled, st.enabled ? 1 : 0);
+    buf.sh->volume = st.volume / 100.f;
     trayShow(st.enabled, NIM_ADD);
-    FILETIME iniTime = {};
-    std::vector<std::unique_ptr<Source>> srcs;
-    std::vector<float> conv, mix;
-    DWORD lastIni = 0, lastScan = 0;
-    LARGE_INTEGER freq, t0;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
-    double produced = 0.0;
-    float peakHold = 0.f;
 
+    HelperShared hs;
+    hs.sh = buf.sh;
+    std::thread audio(audioThread, &hs);
+
+    FILETIME iniTime = {};
+    DWORD lastIni = 0, lastScan = 0;
     while (!g_helperQuit) {
         DWORD now = GetTickCount();
 
@@ -701,14 +790,16 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
                 CompareFileTime(&fa.ftLastWriteTime, &iniTime) != 0) {
                 iniTime = fa.ftLastWriteTime;
                 st = loadSettings();
+                lastScan = 0; // apply list changes right away
             }
             InterlockedExchange(&buf.sh->enabled, st.enabled ? 1 : 0);
             buf.sh->volume = st.volume / 100.f;
             if (g_trayState != (st.enabled ? 1 : 0)) trayShow(st.enabled, NIM_MODIFY);
         }
 
-        if (now - lastScan >= 2000) {
-            lastScan = now;
+        if (lastScan == 0 || now - lastScan >= 2000) {
+            lastScan = now ? now : 1;
+            // slow work happens here, away from the audio thread
             auto ps = snapshot();
             std::set<std::wstring> targets;
             if (st.whitelistMode) {
@@ -718,23 +809,28 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
                     if (std::find(st.black.begin(), st.black.end(), e) == st.black.end() && e.rfind(L"discord", 0) != 0)
                         targets.insert(e);
             }
-            srcs.erase(std::remove_if(srcs.begin(), srcs.end(), [&](const std::unique_ptr<Source>& s) {
-                return !targets.count(s->exe) || !processAlive(s->pid);
-            }), srcs.end());
+            std::vector<std::shared_ptr<Source>> cur;
+            { std::lock_guard<std::mutex> g(hs.lock); cur = hs.srcs; }
+            std::vector<std::shared_ptr<Source>> keep;
+            for (auto& s : cur)
+                if (!s->dead && targets.count(s->exe) && processAlive(s->pid)) keep.push_back(s);
             for (auto& e : targets) {
                 bool have = false;
-                for (auto& s : srcs) if (s->exe == e) { have = true; break; }
+                for (auto& s : keep) if (s->exe == e) { have = true; break; }
                 if (have) continue;
                 DWORD pid = findRootPid(ps, e);
                 if (!pid) continue;
-                auto s = std::make_unique<Source>();
+                auto s = std::make_shared<Source>();
                 s->exe = e;
                 s->pid = pid;
                 s->evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (SUCCEEDED(openLoopback(pid, s->evt, &s->client, &s->cap, &s->isFloat))) srcs.push_back(std::move(s));
+                if (SUCCEEDED(openLoopback(pid, s->evt, &s->client, &s->cap, &s->isFloat))) keep.push_back(s);
             }
+            { std::lock_guard<std::mutex> g(hs.lock); hs.srcs = keep; }
+            cur.clear(); // dropped sources are released here, outside the audio thread
+
             std::string names;
-            for (auto& s : srcs) {
+            for (auto& s : keep) {
                 char b[MAX_PATH];
                 WideCharToMultiByte(CP_UTF8, 0, s->exe.c_str(), -1, b, MAX_PATH, nullptr, nullptr);
                 if (!names.empty()) names += ", ";
@@ -744,54 +840,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             memcpy((void*)buf.sh->capturing, names.c_str(), names.size() + 1);
         }
 
-        for (size_t i = 0; i < srcs.size();) {
-            Source& s = *srcs[i];
-            UINT32 pk = 0;
-            HRESULT hr = S_OK;
-            while (SUCCEEDED(hr = s.cap->GetNextPacketSize(&pk)) && pk > 0) {
-                BYTE* d = nullptr; UINT32 fr = 0; DWORD fl = 0;
-                hr = s.cap->GetBuffer(&d, &fr, &fl, nullptr, nullptr);
-                if (FAILED(hr)) break;
-                conv.assign((size_t)fr * 2, 0.f);
-                if (!(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                    if (s.isFloat) {
-                        memcpy(conv.data(), d, conv.size() * sizeof(float));
-                    } else {
-                        const int16_t* p = (const int16_t*)d;
-                        for (size_t k = 0; k < conv.size(); k++) conv[k] = p[k] / 32768.f;
-                    }
-                }
-                s.el.push(conv.data(), fr);
-                s.cap->ReleaseBuffer(fr);
-            }
-            if (FAILED(hr)) srcs.erase(srcs.begin() + i);
-            else i++;
-        }
-
-        LARGE_INTEGER t;
-        QueryPerformanceCounter(&t);
-        double due = (double)(t.QuadPart - t0.QuadPart) * SR / (double)freq.QuadPart - produced;
-        if (due > SR / 10) { produced += due - SR / 100; due = SR / 100; }
-        size_t n = (size_t)due;
-        if (n > 0) {
-            mix.assign(n * 2, 0.f);
-            for (auto& s : srcs) s->el.pullAdd(mix.data(), n);
-            float vol = buf.sh->volume, pk = 0.f;
-            LONG64 w = buf.sh->writePos;
-            for (size_t k = 0; k < n; k++) {
-                size_t idx = (size_t)((w + (LONG64)k) % CAP_FRAMES) * 2;
-                buf.sh->data[idx] = mix[k * 2];
-                buf.sh->data[idx + 1] = mix[k * 2 + 1];
-                pk = std::max(pk, std::fabs(0.5f * (mix[k * 2] + mix[k * 2 + 1])) * vol);
-            }
-            InterlockedExchange64(&buf.sh->writePos, w + (LONG64)n);
-            produced += (double)n;
-            peakHold = std::max(pk, peakHold * 0.85f);
-            buf.sh->peak = peakHold;
-        }
-        InterlockedExchange64(&buf.sh->helperTick, (LONG64)GetTickCount64());
-
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&m);
@@ -799,7 +848,9 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
         }
     }
 
-    srcs.clear();
+    hs.quit = true;
+    audio.join();
+    { std::lock_guard<std::mutex> g(hs.lock); hs.srcs.clear(); }
     InterlockedExchange64(&buf.sh->helperTick, 0);
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     if (g_nid.hIcon) DestroyIcon(g_nid.hIcon);
@@ -1330,10 +1381,10 @@ struct Plugin {
 
         const uint32_t cap = sh->capFrames;
         const double src = sh->sampleRate ? (double)sh->sampleRate : 48000.0;
-        const double target = src * 0.04;                      // 40 ms cushion
+        const double target = src * 0.06;                      // 60 ms cushion
         const LONG64 w = InterlockedCompareExchange64(&sh->writePos, 0, 0);
         double avail = (double)w - readPos;
-        if (!synced || avail < 0 || avail > src * 0.3 || avail > cap / 2) {
+        if (!synced || avail < 0 || avail > src * 0.4 || avail > cap / 2) {
             readPos = std::max(0.0, (double)w - target);      // (re)start: fade in from silence
             avail = (double)w - readPos;
             availAvg = avail;
