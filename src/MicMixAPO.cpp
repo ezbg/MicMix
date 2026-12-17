@@ -1590,21 +1590,20 @@ struct Plugin {
             }
             float voice = o[i];
             voiceEnv = std::max(std::fabs(voice), voiceEnv * envRel);
-            // ducking: music dips 8 dB while you talk, comes back smoothly
+            // ducking: music dips 8 dB while you talk, comes back smoothly (only the music is affected)
             if (voiceEnv > duckThr) duckHold = duckHoldLen;
             else if (duckHold > 0) duckHold--;
             float dt = duckHold > 0 ? duckDepth : 1.f;
             duck += (dt - duck) * (dt < duck ? dAtk : dRel);
+            if (gain < 1e-6f) gain = 0.f; // fully faded: exact zero, no denormals
             music = last * gain * duck;
 
-            musicEnv = std::max(std::fabs(music), musicEnv * envRel);
-            if (voiceEnv > voiceThr || musicEnv > musicThr) hold = holdLen;
-            else if (hold > 0) hold--;
-            float tg = hold > 0 ? 1.f : 0.f;
-            gate += (tg - gate) * (tg > gate ? gAtk : gRel);
-
-            float y = (voice + music) * gate;
-            o[i] = gate < 1e-4f ? 0.f : softClip(y);
+            // the voice is never altered: without music the mic is bit-exact,
+            // with music it is a plain sum, limited only if the sum itself would clip
+            if (music != 0.f) {
+                float y = voice + music;
+                o[i] = std::fabs(y) > 0.85f ? softClip(y) : y;
+            }
         }
     }
 };
