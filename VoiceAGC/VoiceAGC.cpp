@@ -47,9 +47,14 @@ struct AEffect {
 };
 enum {
     effOpen = 0, effClose = 1, effSetSampleRate = 10, effSetBlockSize = 11, effMainsChanged = 12,
+    effEditGetRect = 13, effEditOpen = 14, effEditClose = 15,
     effGetPlugCategory = 35, effGetEffectName = 45, effGetVendorString = 47, effGetProductString = 48,
     effGetVendorVersion = 49, effCanDo = 51, effGetVstVersion = 58
 };
+struct ERect { int16_t top, left, bottom, right; };
+static const int PW = 420, PH = 150;
+static ERect g_rect = {0, 0, PH, PW};
+static HINSTANCE g_inst = nullptr;
 static const int32_t kVstMagic = ('V' << 24) | ('s' << 16) | ('t' << 8) | 'P';
 
 // ---------------------------------------------------------------- status thread (never in the audio thread)
@@ -113,6 +118,7 @@ struct Plugin {
     double acc = 0.0; int cnt = 0, frame = 480, ramp = 0;
     float gDb = 0.f, gLin = 1.f, gStep = 0.f, noiseDb = -70.f, speechDb = -30.f, lim = 1.f, limRel = 0.f;
     float outAcc = -100.f; long speechFrames = 0; int slot = -1;
+    HWND panel = nullptr;
 
     void setup() {
         frame = std::max(1, (int)(sr * 0.01));
@@ -158,10 +164,81 @@ struct Plugin {
     }
 };
 
+// ---------------------------------------------------------------- status panel (Editor only, read-only)
+static std::wstring lastLogLine() {
+    HANDLE f = CreateFileW(kLog, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz);
+    LONGLONG start = std::max<LONGLONG>(0, sz.QuadPart - 2048);
+    LARGE_INTEGER li; li.QuadPart = start; SetFilePointerEx(f, li, nullptr, FILE_BEGIN);
+    char b[2049]; DWORD n = 0; ReadFile(f, b, 2048, &n, nullptr); CloseHandle(f);
+    b[n] = 0;
+    std::string t(b);
+    // newest line of the stream that carries the most talking
+    size_t e = t.find_last_not_of("\r\n");
+    if (e == std::string::npos) return L"";
+    size_t a = t.rfind('\n', e);
+    std::string line = t.substr(a == std::string::npos ? 0 : a + 1, e - (a == std::string::npos ? 0 : a + 1) + 1);
+    std::wstring w(line.begin(), line.end());
+    return w;
+}
+static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_CREATE: SetTimer(h, 1, 1000, nullptr); return 0;
+    case WM_TIMER: InvalidateRect(h, nullptr, TRUE); return 0;
+    case WM_ERASEBKGND: {
+        RECT r; GetClientRect(h, &r);
+        HBRUSH br = CreateSolidBrush(RGB(32, 34, 38)); FillRect((HDC)wp, &r, br); DeleteObject(br);
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        SetBkMode(dc, TRANSPARENT);
+        HFONT big = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HFONT sm = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HGDIOBJ old = SelectObject(dc, big);
+        SetTextColor(dc, RGB(235, 235, 240));
+        RECT r = {16, 12, PW - 16, 40};
+        DrawTextW(dc, L"VoiceAGC", -1, &r, DT_LEFT | DT_SINGLELINE);
+        SelectObject(dc, sm);
+        SetTextColor(dc, RGB(150, 155, 165));
+        RECT r2 = {16, 44, PW - 16, 80};
+        DrawTextW(dc, L"Automatic voice gain, nothing to set. Target -18 dBFS, noise kept under -50 dBFS. Turn it off with the power button of this line.", -1, &r2, DT_LEFT | DT_WORDBREAK);
+        std::wstring l = lastLogLine();
+        std::wstring shown = L"Waiting for the mic to be used...";
+        size_t g = l.find(L"gain=");
+        if (g != std::wstring::npos) {
+            size_t sp = l.find(L"  out(speech)");
+            shown = L"Now: " + l.substr(g, (sp == std::wstring::npos ? l.size() : sp) - g);
+            size_t o = l.find(L"out(speech)=");
+            if (o != std::wstring::npos) { size_t e2 = l.find(L"  ", o); shown += L"   \u2192   voice " + l.substr(o + 12, e2 == std::wstring::npos ? std::wstring::npos : e2 - o - 12); }
+        }
+        SetTextColor(dc, RGB(90, 200, 120));
+        RECT r3 = {16, 96, PW - 16, 130};
+        DrawTextW(dc, shown.c_str(), -1, &r3, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(dc, old); DeleteObject(big); DeleteObject(sm);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DESTROY: KillTimer(h, 1); return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static HWND openPanel(HWND parent) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc = {}; wc.lpfnWndProc = panelProc; wc.hInstance = g_inst; wc.lpszClassName = L"VoiceAGCPanel";
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        RegisterClassW(&wc); reg = true;
+    }
+    return CreateWindowExW(0, L"VoiceAGCPanel", L"", WS_CHILD | WS_VISIBLE, 0, 0, PW, PH, parent, nullptr, g_inst, nullptr);
+}
+
 static intptr_t dispatcher(AEffect* e, int32_t op, int32_t, intptr_t, void* ptr, float opt) {
     Plugin* p = (Plugin*)e->object;
     switch (op) {
     case effClose:
+        if (p->panel) { DestroyWindow(p->panel); p->panel = nullptr; }
         if (p->slot >= 0) g_slot[p->slot].used = 0;
         delete p;
         if (--g_users == 0 && g_thread) { SetEvent(g_quit); WaitForSingleObject(g_thread, 3000); CloseHandle(g_thread); g_thread = nullptr; }
@@ -169,6 +246,15 @@ static intptr_t dispatcher(AEffect* e, int32_t op, int32_t, intptr_t, void* ptr,
     case effSetSampleRate:
         if (opt > 0) { p->sr = opt; p->setup(); }
         return 0;
+    case effEditGetRect:
+        if (ptr) *(ERect**)ptr = &g_rect;
+        return 1;
+    case effEditOpen:
+        if (ptr && !p->panel) p->panel = openPanel((HWND)ptr);
+        return p->panel ? 1 : 0;
+    case effEditClose:
+        if (p->panel) { DestroyWindow(p->panel); p->panel = nullptr; }
+        return 1;
     case effGetEffectName:
     case effGetProductString:
         if (ptr) strcpy((char*)ptr, "VoiceAGC");
@@ -197,7 +283,7 @@ extern "C" __declspec(dllexport) AEffect* VSTPluginMain(audioMasterCallback) {
     fx.getParameter = getParameter;
     fx.numInputs = 1;
     fx.numOutputs = 1;
-    fx.flags = (1 << 4); // can replacing, no editor
+    fx.flags = (1 << 4) | (1 << 0); // can replacing, has a (read-only) status panel
     fx.ioRatio = 1.f;
     fx.object = p;
     fx.uniqueID = ('V' << 24) | ('A' << 16) | ('G' << 8) | 'C';
@@ -217,8 +303,9 @@ extern "C" __declspec(dllexport) AEffect* VSTPluginMain(audioMasterCallback) {
     return &fx;
 }
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hi, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        g_inst = hi;
         wchar_t exe[MAX_PATH] = L"";
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         _wcslwr(exe);

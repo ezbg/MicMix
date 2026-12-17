@@ -16,4 +16,4 @@ VSTPlugin: Library ..\config\MicMixAPO.dll
 
 Status every 2 s in `C:\ProgramData\MicMix\voiceagc.log`. Turn it off with the line's power button in the Editor.
 
-Build: `x86_64-w64-mingw32-g++ -O2 -std=c++17 -shared -static VoiceAGC.cpp -o VoiceAGC.dll`
+Build: `x86_64-w64-mingw32-g++ -O2 -std=c++17 -shared -static VoiceAGC.cpp -o VoiceAGC.dll -luser32 -lgdi32`
