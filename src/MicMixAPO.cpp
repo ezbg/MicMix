@@ -84,7 +84,7 @@ struct MMShared {
     volatile LONG64 helperTick;                      // 32
     volatile LONG64 readerTick;                      // 40
     volatile float peak;                             // 48
-    uint32_t pad0;                                   // 52
+    volatile LONG voiceAgc;                          // 52  voice auto-gain on/off
     char capturing[196];                             // 56
     uint32_t pad1;                                   // 252
     // ---- diagnostics (256..511)
@@ -93,7 +93,8 @@ struct MMShared {
     volatile LONG pCalls, pBlock, pUnderruns, pResyncs, pEnabledCalls;            // plugin (audio engine)
     volatile float pAvailMs, pAvailMinMs, pRatio, pSr;
     volatile LONG dState;                                                          // Discord auto open-mic state
-    uint8_t diagPad[256 - 18 * 4];
+    volatile float pAgcDb, pSpeechDb, pNoiseDb;                                   // voice auto-gain
+    uint8_t diagPad[256 - 21 * 4];
     float data[1];                                   // 512
 };
 #pragma pack(pop)
@@ -173,6 +174,7 @@ struct Settings {
     bool enabled = false;
     int volume = 100;
     bool whitelistMode = true;
+    bool voiceAgc = true;
     std::vector<std::wstring> white{L"brave.exe"};
     std::vector<std::wstring> black{L"discord.exe"};
 };
@@ -205,6 +207,7 @@ static Settings loadSettings() {
     s.enabled = iniGet(L"enabled", L"0") == L"1";
     s.volume = _wtoi(iniGet(L"level", L"100").c_str());
     s.whitelistMode = iniGet(L"mode", L"whitelist") != L"blacklist";
+    s.voiceAgc = iniGet(L"voiceagc", L"1") == L"1";
     s.white = splitList(iniGet(L"whitelist", L"brave.exe"));
     s.black = splitList(iniGet(L"blacklist", L"discord.exe"));
     return s;
@@ -212,6 +215,7 @@ static Settings loadSettings() {
 static void saveSettings(const Settings& s) {
     WritePrivateProfileStringW(L"MicMix", L"enabled", s.enabled ? L"1" : L"0", kIni);
     WritePrivateProfileStringW(L"MicMix", L"level", std::to_wstring(s.volume).c_str(), kIni);
+    WritePrivateProfileStringW(L"MicMix", L"voiceagc", s.voiceAgc ? L"1" : L"0", kIni);
     WritePrivateProfileStringW(L"MicMix", L"mode", s.whitelistMode ? L"whitelist" : L"blacklist", kIni);
     WritePrivateProfileStringW(L"MicMix", L"whitelist", joinList(s.white).c_str(), kIni);
     WritePrivateProfileStringW(L"MicMix", L"blacklist", joinList(s.black).c_str(), kIni);
@@ -1350,6 +1354,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
     Settings st = loadSettings();
     InterlockedExchange(&buf.sh->enabled, st.enabled ? 1 : 0);
     buf.sh->volume = st.volume / 100.f;
+    buf.sh->voiceAgc = st.voiceAgc ? 1 : 0;
     trayShow(st.enabled, NIM_ADD);
 
     HelperShared hs;
@@ -1396,16 +1401,17 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             lastLog = now;
             MMShared* d = buf.sh;
             SYSTEMTIME tm; GetLocalTime(&tm);
-            char line[512];
+            char line[640];
             LONG loops = d->hLoops, pk = d->hPackets, calls = d->pCalls, en = d->pEnabledCalls;
             snprintf(line, sizeof(line),
                 "%02d:%02d:%02d on=%ld vol=%.0f%% | helper loops/s=%ld maxgap=%.1fms src=%ld pkts/s=%ld fill=%.1fms min=%.1fms underruns=%ld catchups=%ld | "
-                "mic calls/s=%ld active/s=%ld block=%ld sr=%.0f avail=%.1fms min=%.1fms ratio=%.6f underruns=%ld resyncs=%ld | discord=%ld | %s\r\n",
+                "mic calls/s=%ld active/s=%ld block=%ld sr=%.0f avail=%.1fms min=%.1fms ratio=%.6f underruns=%ld resyncs=%ld | discord=%ld | agc=%ld gain=%+.1fdB speech=%.1f noise=%.1f | %s\r\n",
                 tm.wHour, tm.wMinute, tm.wSecond, (long)d->enabled, d->volume * 100.f,
                 (long)(loops - prevLoops), d->hMaxGapUs / 1000.0, (long)d->hSrcCount, (long)(pk - prevPk), d->hFillMs, d->hFillMinMs,
                 (long)d->hUnderruns, (long)d->hCatchups,
                 (long)(calls - prevCalls), (long)(en - prevEn), (long)d->pBlock, d->pSr, d->pAvailMs,
                 d->pAvailMinMs > 1e8f ? -1.f : d->pAvailMinMs, d->pRatio, (long)d->pUnderruns, (long)d->pResyncs, (long)d->dState,
+                (long)d->voiceAgc, d->pAgcDb, d->pSpeechDb, d->pNoiseDb,
                 (const char*)d->capturing);
             prevLoops = loops; prevPk = pk; prevCalls = calls; prevEn = en;
             d->hMaxGapUs = 0;
@@ -1445,6 +1451,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             }
             InterlockedExchange(&buf.sh->enabled, st.enabled ? 1 : 0);
             buf.sh->volume = st.volume / 100.f;
+            buf.sh->voiceAgc = st.voiceAgc ? 1 : 0;
             if (g_trayState != (st.enabled ? 1 : 0)) trayShow(st.enabled, NIM_MODIFY);
         }
 
@@ -1544,7 +1551,7 @@ static void ensureHelper() {
 
 // =============================================================== panel (inside the Equalizer APO Editor)
 enum { IDC_APPS = 1001, IDC_WHITE, IDC_BLACK, IDC_REFRESH, IDC_ADDW, IDC_ADDB, IDC_REMW, IDC_REMB, IDC_DID, IDC_DSECRET };
-static const int PANEL_W = 480, PANEL_H = 590;
+static const int PANEL_W = 480, PANEL_H = 620;
 
 struct Panel {
     HWND wnd = nullptr;
@@ -1572,12 +1579,14 @@ struct Panel {
     const RECT rMeter = {100, 137, 464, 145};
     const RECT rSeg = {16, 162, 464, 194};
     const RECT rHint = {16, 196, 464, 214};
-    const RECT rDiscRow = {16, 448, 464, 474};
-    const RECT rDiscSwitch = {420, 451, 464, 471};
-    const RECT rDidLbl = {16, 478, 236, 494}, rDsecLbl = {244, 478, 464, 494};
-    const RECT rDidBox = {16, 496, 236, 522}, rDsecBox = {244, 496, 464, 522};
-    const RECT rStatus = {16, 534, 464, 556};
-    const RECT rDiscStatus = {16, 558, 464, 580};
+    const RECT rAgcRow = {16, 448, 464, 474};
+    const RECT rAgcSwitch = {420, 451, 464, 471};
+    const RECT rDiscRow = {16, 478, 464, 504};
+    const RECT rDiscSwitch = {420, 481, 464, 501};
+    const RECT rDidLbl = {16, 508, 236, 524}, rDsecLbl = {244, 508, 464, 524};
+    const RECT rDidBox = {16, 526, 236, 552}, rDsecBox = {244, 526, 464, 552};
+    const RECT rStatus = {16, 564, 464, 586};
+    const RECT rDiscStatus = {16, 588, 464, 610};
     static const int colW = 144, x1 = 16, x2 = 168, x3 = 320, yLbl = 222, yList = 244, hList = 128;
 
     HWND item(int id) { return GetDlgItem(wnd, id); }
@@ -1667,6 +1676,7 @@ struct Panel {
         if (buf.sh && buf.writable) {
             InterlockedExchange(&buf.sh->enabled, st.enabled ? 1 : 0);
             buf.sh->volume = st.volume / 100.f;
+            buf.sh->voiceAgc = st.voiceAgc ? 1 : 0;
         }
         InvalidateRect(wnd, nullptr, FALSE);
     }
@@ -1690,6 +1700,7 @@ struct Panel {
         f = std::max(0.f, std::min(1.f, f));
         st.volume = (int)std::lround(f * 200.f);
         if (buf.sh && buf.writable) buf.sh->volume = st.volume / 100.f;
+        if (buf.sh && buf.writable) buf.sh->voiceAgc = st.voiceAgc ? 1 : 0;
         RECT r = {rSlider.left - 4, rSlider.top, rVolVal.right, rSlider.bottom};
         InvalidateRect(wnd, &r, FALSE);
     }
@@ -1805,6 +1816,12 @@ struct Panel {
                 ui::fillRound(g, c, 8, ui::CARD);
             }
 
+            // voice auto-gain
+            ui::text(g, L"Voice auto-gain (like Discord's, music untouched)", rAgcRow, fNorm, ui::TEXT);
+            ui::fillRound(g, rAgcSwitch, 10, st.voiceAgc ? ui::ON : ui::CARD2);
+            ui::fillCircle(g, st.voiceAgc ? rAgcSwitch.right - 10.f : rAgcSwitch.left + 10.f,
+                           (rAgcSwitch.top + rAgcSwitch.bottom) / 2.f, 7.f, RGB(255, 255, 255));
+
             // Discord auto open-mic
             ui::text(g, L"Discord: open the mic automatically while music plays", rDiscRow, fNorm, ui::TEXT);
             ui::fillRound(g, rDiscSwitch, 10, discAuto ? ui::ON : ui::CARD2);
@@ -1899,6 +1916,7 @@ struct Panel {
         else if (hit(sl, p)) { dragging = true; SetCapture(wnd); setVolFromX(p.x); }
         else if (hit(segHalf(true), p)) { if (!st.whitelistMode) { st.whitelistMode = true; apply(); } }
         else if (hit(segHalf(false), p)) { if (st.whitelistMode) { st.whitelistMode = false; apply(); } }
+        else if (hit(rAgcRow, p)) { st.voiceAgc = !st.voiceAgc; apply(); }
         else if (hit(rDiscRow, p)) {
             discAuto = !discAuto;
             regSet(L"DiscordAuto", discAuto ? L"1" : L"0");
@@ -1908,7 +1926,7 @@ struct Panel {
     bool clickable(POINT p) {
         RECT sl = rSlider;
         InflateRect(&sl, 6, 6);
-        return hit(rToggle, p) || hit(sl, p) || hit(rSeg, p) || hit(rDiscRow, p);
+        return hit(rToggle, p) || hit(sl, p) || hit(rSeg, p) || hit(rDiscRow, p) || hit(rAgcRow, p);
     }
     void command(int id) {
         switch (id) {
@@ -2076,6 +2094,42 @@ struct Plugin {
     float voiceEnv = 0.f, musicEnv = 0.f, gate = 0.f, duck = 1.f;
     int64_t hold = 0, duckHold = 0;
 
+    // ---- voice auto-gain (modelled on WebRTC AGC2 "adaptive digital"):
+    // 10 ms frames, speech-only level estimate, target -18 dBFS, gain -10..+30 dB moving at most
+    // 3 dB/s up (only while you speak) and 6 dB/s down, background noise never pushed above -50 dBFS,
+    // then a -1 dBFS peak limiter. Applied to the voice before the music is added.
+    struct Agc {
+        double acc = 0.0; int cnt = 0, frame = 480, ramp = 0;
+        float gDb = 0.f, gLin = 1.f, gStep = 0.f, noiseDb = -70.f, speechDb = -30.f, lim = 1.f, limRel = 0.f;
+        bool init = false;
+        void setup(double sr, float startDb) {
+            frame = (int)(sr * 0.01); limRel = (float)(1.0 - std::exp(-1.0 / (0.08 * sr)));
+            if (startDb > -10.f && startDb < 30.f) { gDb = startDb; gLin = std::pow(10.f, gDb / 20.f); }
+            init = true;
+        }
+        inline float run(float x) {
+            acc += (double)x * x;
+            if (++cnt >= frame) {
+                float lv = (float)(10.0 * std::log10(acc / cnt + 1e-12));
+                acc = 0.0; cnt = 0;
+                if (lv < noiseDb) noiseDb += (lv - noiseDb) * 0.5f; else noiseDb += 0.01f;   // floor: fast down, 1 dB/s up
+                noiseDb = std::max(-100.f, noiseDb);
+                bool speech = lv > noiseDb + 10.f && lv > -60.f;
+                if (speech) speechDb += (lv - speechDb) * (lv > speechDb ? 0.05f : 0.02f);
+                float want = std::max(-10.f, std::min(30.f, -18.f - speechDb));
+                if (want > 0.f) want = std::min(want, std::max(0.f, -50.f - noiseDb));
+                if (want > gDb) { if (speech) gDb = std::min(want, gDb + 0.03f); }
+                else gDb = std::max(want, gDb - 0.06f);
+                gStep = (std::pow(10.f, gDb / 20.f) - gLin) / frame; ramp = frame;
+            }
+            if (ramp > 0) { gLin += gStep; ramp--; }
+            float y = x * gLin, a = std::fabs(y);
+            float need = a > 0.891f ? 0.891f / a : 1.f;                // -1 dBFS ceiling
+            if (need < lim) lim = need; else lim += (1.f - lim) * limRel;
+            return y * lim;
+        }
+    } agc;
+
     void process(float** in, float** out, int32_t n) {
         if (in[0] != out[0]) memcpy(out[0], in[0], sizeof(float) * n);
         if (!g_inAudioEngine) return; // the Editor's preview never mixes music
@@ -2144,8 +2198,11 @@ struct Plugin {
         const float dAtk = (float)(1.0 - std::exp(-1.0 / (0.04 * sr)));  // duck in 40 ms
         const float dRel = (float)(1.0 - std::exp(-1.0 / (0.6 * sr)));   // recover in 600 ms
 
+        const bool agcOn = sh->voiceAgc != 0;
+        if (agcOn && !agc.init) agc.setup(sr, sh->pAgcDb);
         float* o = out[0];
         for (int32_t i = 0; i < n; i++) {
+            if (agcOn) o[i] = agc.run(o[i]);
             float music = 0.f;
             if (on) {
                 int64_t k = (int64_t)readPos;
@@ -2182,6 +2239,11 @@ struct Plugin {
                 o[i] = std::fabs(y) > 0.85f ? softClip(y) : y;
             }
         }
+        if (buf.writable) {
+            sh->pAgcDb = agcOn ? agc.gDb : 0.f;
+            sh->pSpeechDb = agc.speechDb;
+            sh->pNoiseDb = agc.noiseDb;
+        }
     }
 };
 
@@ -2194,6 +2256,7 @@ static intptr_t dispatcher(AEffect* e, int32_t op, int32_t, intptr_t, void* ptr,
         return 1;
     case effSetSampleRate:
         if (opt > 0) p->sr = opt;
+        p->agc.init = false;
         p->synced = false;
         return 0;
     case effMainsChanged:
