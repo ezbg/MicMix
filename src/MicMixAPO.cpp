@@ -815,7 +815,9 @@ enum DiscordState : LONG {
     DS_NO_DISCORD = 2,   // Discord not running
     DS_AUTHORIZE = 3,    // waiting for "Authorize" in Discord
     DS_OPEN = 4,         // mic forced open while music plays
-    DS_ERROR = 5         // RPC refused (see log)
+    DS_ERROR = 5,        // RPC refused (see log)
+    DS_LOCKED = 6,       // Voice Isolation profile: Discord ignores outside changes
+    DS_STUDIO = 7        // Studio profile: music already goes through
 };
 
 // detailed Discord exchange log: C:\ProgramData\MicMix\discord.log
@@ -1069,9 +1071,19 @@ private:
             restore(); disconnect(); state = DS_ERROR; return;
         }
         std::string check;
-        if (command("GET_VOICE_SETTINGS", "{}", check, 5000)) dlog("mic opened, Discord now: " + clip(stripDevices(jsonObj(check, "data")), 900));
         lastError.clear();
         state = DS_OPEN;
+        if (command("GET_VOICE_SETTINGS", "{}", check, 5000)) {
+            std::string d = jsonObj(check, "data");
+            dlog("mic opened, Discord now: " + clip(stripDevices(d), 900));
+            if (jsonScalar(jsonObj(d, "mode"), "auto_threshold") == "true") {
+                // a locked preset profile ignored us
+                bool studio = jsonScalar(d, "automatic_gain_control") == "false" && jsonScalar(d, "echo_cancellation") == "false" &&
+                              jsonScalar(d, "noise_suppression") == "false";
+                state = studio ? DS_STUDIO : DS_LOCKED;
+                dlog(studio ? "Studio profile: nothing to change" : "Voice Isolation profile: Discord ignored the change");
+            }
+        }
     }
     // writes back exactly what was saved before opening the mic
     void restore() {
@@ -1811,7 +1823,7 @@ struct Panel {
             ui::fillCircle(g, rStatus.left + 300.f, cy, 4.f, micOk ? ui::ON : ui::CARD2);
             RECT s2 = {rStatus.left + 309, rStatus.top, rStatus.right, rStatus.bottom};
             ui::text(g, micOk ? L"Mic in use" : L"Mic not in use", s2, fSmall, micOk ? ui::TEXT : ui::SUB);
-            const wchar_t* ds = L"Discord: idle (opens when music plays)";
+            const wchar_t* ds = L"Discord: ready \u00B7 use the Custom or Studio profile, not Voice Isolation";
             COLORREF dc = ui::CARD2;
             switch (discState) {
             case 1: ds = L"Discord: enter your app Client ID and Secret"; dc = ui::WARN; break;
@@ -1819,6 +1831,8 @@ struct Panel {
             case 3: ds = L"Discord: click \"Authorize\" in the Discord window"; dc = ui::WARN; break;
             case 4: ds = L"Discord: mic open (music playing)"; dc = ui::ON; break;
             case 5: ds = L"Discord: connection refused (see diag.log)"; dc = ui::WARN; break;
+            case 6: ds = L"Discord: Voice Isolation blocks it \u00B7 switch to Custom"; dc = ui::WARN; break;
+            case 7: ds = L"Discord: Studio profile, music already goes through"; dc = ui::ON; break;
             }
             if (!discAuto) { ds = L"Discord: automatic open-mic is off"; dc = ui::CARD2; }
             float dy = (rDiscStatus.top + rDiscStatus.bottom) / 2.f;
