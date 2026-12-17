@@ -818,6 +818,24 @@ enum DiscordState : LONG {
     DS_ERROR = 5         // RPC refused (see log)
 };
 
+// returns the JSON object that follows "key": (balanced braces), or ""
+static std::string jsonObj(const std::string& j, const std::string& key) {
+    size_t p = j.find("\"" + key + "\"");
+    if (p == std::string::npos) return "";
+    p = j.find('{', p);
+    if (p == std::string::npos) return "";
+    int depth = 0;
+    bool str = false;
+    for (size_t i = p; i < j.size(); i++) {
+        char c = j[i];
+        if (str) { if (c == '\\') i++; else if (c == '"') str = false; continue; }
+        if (c == '"') str = true;
+        else if (c == '{') depth++;
+        else if (c == '}') { if (--depth == 0) return j.substr(p, i - p + 1); }
+    }
+    return "";
+}
+
 class DiscordLink {
 public:
     std::atomic<LONG> state{DS_OFF};
@@ -825,33 +843,38 @@ public:
 
     // called ~10x per second from its own thread
     void update(bool want) {
-        if (!want) { if (pipe_ != INVALID_HANDLE_VALUE) disconnect(); state = DS_OFF; return; }
+        if (!want) {
+            if (pipe_ != INVALID_HANDLE_VALUE) { restore(); disconnect(); }
+            else if (regGet(L"DiscordRestorePending") == L"1" && GetTickCount() - lastTry_ > 5000) {
+                // a previous session ended without restoring (crash, shutdown): fix it now
+                lastTry_ = GetTickCount();
+                if (connectAuth(false)) { restore(); disconnect(); }
+            }
+            state = DS_OFF;
+            return;
+        }
         if (pipe_ != INVALID_HANDLE_VALUE) {
-            // still connected? any close / error frame ends the session
             DWORD avail = 0;
-            if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) { disconnect(); }
-            else if (avail >= 8) { int op; std::string j; if (!readFrame(op, j, 100) || op == 2) disconnect(); }
+            if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) { closePipe(); }
+            else if (avail >= 8) { int op; std::string j; if (!readFrame(op, j, 100) || op == 2) closePipe(); }
             if (pipe_ != INVALID_HANDLE_VALUE) return;
         }
         DWORD now = GetTickCount();
         if (now - lastTry_ < 4000) return;
         lastTry_ = now;
-        connectAndOpen();
+        if (!connectAuth(true)) return;
+        openMic();
     }
-    ~DiscordLink() { disconnect(); }
+    void shutdown() { if (pipe_ != INVALID_HANDLE_VALUE) { restore(); disconnect(); } }
+    ~DiscordLink() { shutdown(); }
 
 private:
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
     DWORD lastTry_ = 0;
     int nonce_ = 0;
 
-    void disconnect() {
-        if (pipe_ != INVALID_HANDLE_VALUE) {
-            writeFrame(2, "{}");
-            CloseHandle(pipe_);
-            pipe_ = INVALID_HANDLE_VALUE;
-        }
-    }
+    void closePipe() { if (pipe_ != INVALID_HANDLE_VALUE) { CloseHandle(pipe_); pipe_ = INVALID_HANDLE_VALUE; } }
+    void disconnect() { if (pipe_ != INVALID_HANDLE_VALUE) { writeFrame(2, "{}"); closePipe(); } }
     bool writeFrame(int op, const std::string& json) {
         std::string f(8 + json.size(), '\0');
         int32_t o = op, l = (int32_t)json.size();
@@ -884,7 +907,6 @@ private:
         op = o;
         return true;
     }
-    // sends a command and waits for the reply carrying the same nonce
     bool command(const std::string& cmd, const std::string& args, std::string& reply, DWORD timeoutMs) {
         std::string n = std::to_string(++nonce_);
         if (!writeFrame(1, "{\"cmd\":\"" + cmd + "\",\"args\":" + args + ",\"nonce\":\"" + n + "\"}")) return false;
@@ -906,58 +928,74 @@ private:
         if (!rt.empty()) regSet(L"DiscordRefreshToken", widen(rt));
         return true;
     }
-    void connectAndOpen() {
+    // connects and authenticates; allowPrompt=false never shows the Authorize window
+    bool connectAuth(bool allowPrompt) {
         std::string id = trimS(narrow(regGet(L"DiscordClientId")));
         std::string secret = trimS(narrow(regGet(L"DiscordClientSecret")));
-        if (id.empty() || secret.empty()) { state = DS_NO_CREDS; return; }
+        if (id.empty() || secret.empty()) { state = DS_NO_CREDS; return false; }
         for (int i = 0; i < 10 && pipe_ == INVALID_HANDLE_VALUE; i++) {
             std::wstring name = L"\\\\.\\pipe\\discord-ipc-" + std::to_wstring(i);
             pipe_ = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         }
-        if (pipe_ == INVALID_HANDLE_VALUE) { state = DS_NO_DISCORD; return; }
+        if (pipe_ == INVALID_HANDLE_VALUE) { state = DS_NO_DISCORD; return false; }
         int op; std::string j;
         if (!writeFrame(0, "{\"v\":1,\"client_id\":\"" + id + "\"}") || !readFrame(op, j, 3000) || op != 1) {
             lastError = "handshake: " + j.substr(0, 200);
-            disconnect(); state = DS_ERROR; return;
+            disconnect(); state = DS_ERROR; return false;
         }
         std::string reply;
-        bool authed = false;
         std::string at = narrow(regGet(L"DiscordAccessToken"));
-        if (!at.empty()) authed = command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000);
-        if (!authed) {
-            std::string rt = narrow(regGet(L"DiscordRefreshToken"));
-            if (!rt.empty() && exchangeToken("client_id=" + urlEnc(id) + "&client_secret=" + urlEnc(secret) +
-                                             "&grant_type=refresh_token&refresh_token=" + urlEnc(rt))) {
-                at = narrow(regGet(L"DiscordAccessToken"));
-                authed = command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000);
-            }
-        }
-        if (!authed) {
-            state = DS_AUTHORIZE; // Discord shows an "Authorize MicMix?" window
-            if (!command("AUTHORIZE", "{\"client_id\":\"" + id + "\",\"scopes\":[\"rpc\",\"rpc.voice.write\"]}", reply, 120000)) {
-                lastError = "authorize: " + reply.substr(0, 200);
-                disconnect(); state = DS_ERROR; return;
-            }
-            std::string code = jsonStr(reply, "code");
-            if (code.empty() || !exchangeToken("client_id=" + urlEnc(id) + "&client_secret=" + urlEnc(secret) +
-                                                "&grant_type=authorization_code&code=" + urlEnc(code) +
-                                                "&redirect_uri=" + urlEnc("http://localhost"))) {
-                disconnect(); state = DS_ERROR; return;
-            }
+        if (!at.empty() && command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000)) return true;
+        std::string rt = narrow(regGet(L"DiscordRefreshToken"));
+        if (!rt.empty() && exchangeToken("client_id=" + urlEnc(id) + "&client_secret=" + urlEnc(secret) +
+                                         "&grant_type=refresh_token&refresh_token=" + urlEnc(rt))) {
             at = narrow(regGet(L"DiscordAccessToken"));
-            if (!command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000)) {
-                lastError = "authenticate: " + reply.substr(0, 200);
-                disconnect(); state = DS_ERROR; return;
-            }
+            if (command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000)) return true;
         }
-        // the only change: manual voice-activity threshold at -100 dB = mic fully open
+        if (!allowPrompt) { disconnect(); return false; }
+        state = DS_AUTHORIZE;
+        if (!command("AUTHORIZE", "{\"client_id\":\"" + id + "\",\"scopes\":[\"rpc\",\"rpc.voice.write\",\"rpc.voice.read\"]}", reply, 120000)) {
+            lastError = "authorize: " + reply.substr(0, 200);
+            disconnect(); state = DS_ERROR; return false;
+        }
+        std::string code = jsonStr(reply, "code");
+        if (code.empty() || !exchangeToken("client_id=" + urlEnc(id) + "&client_secret=" + urlEnc(secret) +
+                                            "&grant_type=authorization_code&code=" + urlEnc(code) +
+                                            "&redirect_uri=" + urlEnc("http://localhost"))) {
+            disconnect(); state = DS_ERROR; return false;
+        }
+        at = narrow(regGet(L"DiscordAccessToken"));
+        if (!command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000)) {
+            lastError = "authenticate: " + reply.substr(0, 200);
+            disconnect(); state = DS_ERROR; return false;
+        }
+        return true;
+    }
+    void openMic() {
+        std::string reply;
+        // 1) remember the user's own voice-activity settings (unless they are already ours)
+        if (regGet(L"DiscordRestorePending") != L"1" && command("GET_VOICE_SETTINGS", "{}", reply, 5000)) {
+            std::string mode = jsonObj(jsonObj(reply, "data"), "mode");
+            if (!mode.empty()) regSet(L"DiscordSavedMode", widen(mode));
+        }
+        // 2) the only change: manual threshold at -100 dB = mic fully open
         if (!command("SET_VOICE_SETTINGS",
                      "{\"mode\":{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":false,\"threshold\":-100}}", reply, 5000)) {
             lastError = "set_voice_settings: " + reply.substr(0, 200);
             disconnect(); state = DS_ERROR; return;
         }
+        regSet(L"DiscordRestorePending", L"1");
         lastError.clear();
         state = DS_OPEN;
+    }
+    // writes back exactly what was saved before opening the mic
+    void restore() {
+        if (regGet(L"DiscordRestorePending") != L"1") return;
+        std::string mode = narrow(regGet(L"DiscordSavedMode"));
+        if (mode.empty()) mode = "{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":true}";
+        std::string reply;
+        if (command("SET_VOICE_SETTINGS", "{\"mode\":" + mode + "}", reply, 5000)) regSet(L"DiscordRestorePending", L"0");
+        else lastError = "restore: " + reply.substr(0, 200);
     }
 };
 
@@ -1218,7 +1256,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             shp->dState = link.state;
             Sleep(100);
         }
-        link.update(false);
+        link.shutdown();
         shp->dState = DS_OFF;
         CoUninitialize();
     });

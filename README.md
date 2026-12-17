@@ -75,7 +75,7 @@ Discord's voice detection cuts instrumental music (it only lets speech through).
 3. Paste both into the MicMix panel and keep *Discord: open the mic automatically while music plays* on.
 4. The first time music plays, Discord asks you to authorize MicMix. Click **Authorize** once.
 
-While music plays, MicMix switches voice activity to a manual threshold of -100 dB through Discord's local RPC. When the music stops for 4 s (or MicMix is OFF), it disconnects and Discord restores your previous settings by itself. Credentials and tokens are stored in `HKCU\Software\MicMix`.
+While music plays, MicMix switches voice activity to a manual threshold of -100 dB through Discord's local RPC. Before opening the mic it saves your own voice-activity settings, and when the music stops for 4 s (or MicMix is OFF) it writes them back. If a session ends abruptly (crash, shutdown), the restore runs automatically next time. Credentials and tokens are stored in `HKCU\Software\MicMix`.
 
 ## Best quality in Discord
 
