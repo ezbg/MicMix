@@ -818,6 +818,33 @@ enum DiscordState : LONG {
     DS_ERROR = 5         // RPC refused (see log)
 };
 
+// detailed Discord exchange log: C:\ProgramData\MicMix\discord.log
+static void dlog(const std::string& msg) {
+    SYSTEMTIME tm; GetLocalTime(&tm);
+    char head[32];
+    snprintf(head, sizeof(head), "%02d:%02d:%02d ", tm.wHour, tm.wMinute, tm.wSecond);
+    std::string line = head + msg + "\r\n";
+    HANDLE f = CreateFileW(L"C:\\ProgramData\\MicMix\\discord.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz;
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 512 * 1024) {
+        CloseHandle(f);
+        f = CreateFileW(L"C:\\ProgramData\\MicMix\\discord.log", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
+    DWORD w;
+    WriteFile(f, line.data(), (DWORD)line.size(), &w, nullptr);
+    CloseHandle(f);
+}
+static std::string clip(const std::string& s, size_t n = 400) { return s.size() > n ? s.substr(0, n) + "..." : s; }
+static bool looksLikeOurs(const std::string& mode) {
+    if (mode.find("\"auto_threshold\":false") == std::string::npos) return false;
+    size_t p = mode.find("\"threshold\":");
+    if (p == std::string::npos) return false;
+    double t = atof(mode.c_str() + p + 12);
+    return t <= -99.0;
+}
+
 // returns the JSON object that follows "key": (balanced braces), or ""
 static std::string jsonObj(const std::string& j, const std::string& key) {
     size_t p = j.find("\"" + key + "\"");
@@ -973,17 +1000,22 @@ private:
     }
     void openMic() {
         std::string reply;
-        // 1) remember the user's own voice-activity settings (unless they are already ours)
-        if (regGet(L"DiscordRestorePending") != L"1" && command("GET_VOICE_SETTINGS", "{}", reply, 5000)) {
+        // 1) remember the user's own voice-activity settings (never our own forced state)
+        if (regGet(L"DiscordRestorePending") != L"1") {
+            bool ok = command("GET_VOICE_SETTINGS", "{}", reply, 5000);
             std::string mode = jsonObj(jsonObj(reply, "data"), "mode");
-            if (!mode.empty()) regSet(L"DiscordSavedMode", widen(mode));
+            dlog(std::string("GET before open: ") + (ok ? "ok " : "FAILED ") + clip(ok ? mode : reply));
+            if (ok && !mode.empty() && !looksLikeOurs(mode)) { regSet(L"DiscordSavedMode", widen(mode)); dlog("saved: " + mode); }
+            else { regSet(L"DiscordSavedMode", L""); dlog("nothing valid to save: will restore automatic sensitivity"); }
         }
         // 2) the only change: manual threshold at -100 dB = mic fully open
         if (!command("SET_VOICE_SETTINGS",
                      "{\"mode\":{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":false,\"threshold\":-100}}", reply, 5000)) {
             lastError = "set_voice_settings: " + reply.substr(0, 200);
+            dlog("OPEN FAILED: " + clip(reply));
             disconnect(); state = DS_ERROR; return;
         }
+        dlog("mic opened (manual -100 dB)");
         regSet(L"DiscordRestorePending", L"1");
         lastError.clear();
         state = DS_OPEN;
@@ -992,9 +1024,14 @@ private:
     void restore() {
         if (regGet(L"DiscordRestorePending") != L"1") return;
         std::string mode = narrow(regGet(L"DiscordSavedMode"));
-        if (mode.empty()) mode = "{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":true}";
+        if (mode.empty() || looksLikeOurs(mode)) mode = "{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":true}";
         std::string reply;
-        if (command("SET_VOICE_SETTINGS", "{\"mode\":" + mode + "}", reply, 5000)) regSet(L"DiscordRestorePending", L"0");
+        bool ok = command("SET_VOICE_SETTINGS", "{\"mode\":" + mode + "}", reply, 5000);
+        dlog(std::string("restore SET ") + (ok ? "ok: " : "FAILED: ") + clip(mode) + " -> " + clip(reply));
+        std::string check;
+        if (command("GET_VOICE_SETTINGS", "{}", check, 5000)) dlog("after restore Discord has: " + clip(jsonObj(jsonObj(check, "data"), "mode")));
+        else dlog("verify GET failed: " + clip(check));
+        if (ok) regSet(L"DiscordRestorePending", L"0");
         else lastError = "restore: " + reply.substr(0, 200);
     }
 };
