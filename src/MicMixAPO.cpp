@@ -66,11 +66,12 @@ template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = n
 static std::wstring lower(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
 
 // =============================================================== shared memory
-static const uint32_t MM_MAGIC2 = 0x324D434D; // 'MCM2'
+static const uint32_t MM_MAGIC2 = 0x334D434D; // 'MCM3' (layout with diagnostics)
 static const uint32_t SR = 48000;
 static const uint32_t CAP_FRAMES = SR * 2;
 static const wchar_t* kDir = L"C:\\ProgramData\\MicMix";
-static const wchar_t* kBuf = L"C:\\ProgramData\\MicMix\\micmix2.buf";
+static const wchar_t* kBuf = L"C:\\ProgramData\\MicMix\\micmix3.buf";
+static const wchar_t* kLog = L"C:\\ProgramData\\MicMix\\diag.log";
 static const wchar_t* kIni = L"C:\\ProgramData\\MicMix\\settings2.ini";
 
 #pragma pack(push, 8)
@@ -85,11 +86,17 @@ struct MMShared {
     uint32_t pad0;                                   // 52
     char capturing[196];                             // 56
     uint32_t pad1;                                   // 252
-    float data[1];                                   // 256
+    // ---- diagnostics (256..511)
+    volatile LONG hLoops, hMaxGapUs, hSrcCount, hUnderruns, hCatchups, hPackets;   // helper
+    volatile float hFillMs, hFillMinMs;
+    volatile LONG pCalls, pBlock, pUnderruns, pResyncs, pEnabledCalls;            // plugin (audio engine)
+    volatile float pAvailMs, pAvailMinMs, pRatio, pSr;
+    uint8_t diagPad[256 - 17 * 4];
+    float data[1];                                   // 512
 };
 #pragma pack(pop)
-static_assert(offsetof(MMShared, data) == 256, "format");
-static const DWORD SHARED_SIZE = 256 + CAP_FRAMES * 2 * sizeof(float);
+static_assert(offsetof(MMShared, data) == 512, "format");
+static const DWORD SHARED_SIZE = 512 + CAP_FRAMES * 2 * sizeof(float);
 
 class SharedFile {
 public:
@@ -133,7 +140,7 @@ public:
         sh = (MMShared*)MapViewOfFile(m_, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, SHARED_SIZE);
         if (!sh) { close(); return false; }
         if (create && (sh->magic != MM_MAGIC2 || sh->capFrames != CAP_FRAMES)) {
-            memset(sh, 0, 256);
+            memset(sh, 0, 512);
             sh->version = 2;
             sh->sampleRate = SR;
             sh->capFrames = CAP_FRAMES;
@@ -455,10 +462,13 @@ class Elastic {
 public:
     void push(const float* st, size_t frames) {
         buf_.insert(buf_.end(), st, st + frames * 2);
-        if (fill() > SR * 0.4) dropFront((size_t)(fill() - kTarget)); // way too far behind: catch up once
+        if (fill() > SR * 0.4) { dropFront((size_t)(fill() - kTarget)); catchups++; } // way too far behind: catch up once
     }
     double fill() const { return (double)(buf_.size() / 2) - pos_; }
+    long underruns = 0, catchups = 0;
+    double minFill = 1e9;
     void pullAdd(float* out, size_t n) {
+        minFill = std::min(minFill, fill());
         // slow, smoothed control loop: follows clock drift, ignores packet jitter
         fillAvg_ += (fill() - fillAvg_) * 0.004;
         double err = (fillAvg_ - kTarget) / kTarget;
@@ -476,6 +486,7 @@ public:
                 pos_ += ratio_;
                 gain_ += (1.f - gain_) * 0.004f;   // ~5 ms fade in
             } else {
+                if (primed_) underruns++;
                 primed_ = false;                    // wait for a full cushion before resuming
                 gain_ *= 0.99f;                     // ~2 ms fade out on the last sample
             }
@@ -580,7 +591,15 @@ struct Source {
     }
 };
 
-static const wchar_t* kHelperMutex = L"Local\\MicMixHelper4";
+// one mutex per DLL file, so a newer DLL never waits on an older helper (it replaces it instead)
+static std::wstring helperMutexName() {
+    wchar_t dll[MAX_PATH] = L"";
+    GetModuleFileNameW(g_inst, dll, MAX_PATH);
+    std::wstring n = lower(dll);
+    size_t sl = n.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) n = n.substr(sl + 1);
+    return L"Local\\MicMixHelper_" + n;
+}
 #define WM_MMTRAY (WM_APP + 1)
 enum { IDM_TOGGLE = 3001, IDM_PANEL, IDM_EXIT };
 
@@ -691,9 +710,18 @@ static void audioThread(HelperShared* hs) {
     QueryPerformanceCounter(&t0);
     double produced = 0.0;
     float peakHold = 0.f;
+    LARGE_INTEGER lastLoop = t0;
 
     while (!hs->quit) {
         { std::lock_guard<std::mutex> g(hs->lock); local = hs->srcs; }
+        {
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            LONG gap = (LONG)((now.QuadPart - lastLoop.QuadPart) * 1000000 / freq.QuadPart);
+            lastLoop = now;
+            if (gap > sh->hMaxGapUs) sh->hMaxGapUs = gap;
+            InterlockedIncrement(&sh->hLoops);
+        }
 
         for (auto& sp : local) {
             Source& s = *sp;
@@ -711,6 +739,7 @@ static void audioThread(HelperShared* hs) {
                 }
                 s.el.push(conv.data(), fr);
                 s.cap->ReleaseBuffer(fr);
+                InterlockedIncrement(&sh->hPackets);
             }
             if (FAILED(hr)) s.dead = true;
         }
@@ -736,6 +765,19 @@ static void audioThread(HelperShared* hs) {
             peakHold = std::max(pk, peakHold * 0.9f);
             sh->peak = peakHold;
         }
+        {
+            long u = 0, c = 0; double fmin = 1e9, fsum = 0; int cnt = 0;
+            for (auto& sp : local) if (!sp->dead) {
+                u += sp->el.underruns; c += sp->el.catchups;
+                fmin = std::min(fmin, sp->el.minFill); fsum += sp->el.fill(); cnt++;
+            }
+            sh->hUnderruns = u; sh->hCatchups = c; sh->hSrcCount = cnt;
+            sh->hFillMs = cnt ? (float)(fsum / cnt * 1000.0 / SR) : 0.f;
+            sh->hFillMinMs = cnt && fmin < 1e8 ? (float)(fmin * 1000.0 / SR) : 0.f;
+            static ULONGLONG lastReset = 0;
+            ULONGLONG nowMs = GetTickCount64();
+            if (nowMs - lastReset >= 1000) { lastReset = nowMs; for (auto& sp : local) sp->el.minFill = 1e9; }
+        }
         InterlockedExchange64(&sh->helperTick, (LONG64)GetTickCount64());
         local.clear();
         Sleep(2);
@@ -750,7 +792,7 @@ static void audioThread(HelperShared* hs) {
 
 extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPSTR, int) {
     killOtherHelpers();
-    HANDLE mx = CreateMutexW(nullptr, TRUE, kHelperMutex);
+    HANDLE mx = CreateMutexW(nullptr, TRUE, helperMutexName().c_str());
     if (GetLastError() == ERROR_ALREADY_EXISTS) { if (mx) CloseHandle(mx); return; }
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     gdipInit();
@@ -779,9 +821,41 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
     std::thread audio(audioThread, &hs);
 
     FILETIME iniTime = {};
-    DWORD lastIni = 0, lastScan = 0;
+    DWORD lastIni = 0, lastScan = 0, lastLog = GetTickCount();
+    LONG prevLoops = 0, prevPk = 0, prevCalls = 0, prevEn = 0;
+    buf.sh->pAvailMinMs = 1e9f;
     while (!g_helperQuit) {
         DWORD now = GetTickCount();
+
+        if (now - lastLog >= 1000) {
+            lastLog = now;
+            MMShared* d = buf.sh;
+            SYSTEMTIME tm; GetLocalTime(&tm);
+            char line[512];
+            LONG loops = d->hLoops, pk = d->hPackets, calls = d->pCalls, en = d->pEnabledCalls;
+            snprintf(line, sizeof(line),
+                "%02d:%02d:%02d on=%ld vol=%.0f%% | helper loops/s=%ld maxgap=%.1fms src=%ld pkts/s=%ld fill=%.1fms min=%.1fms underruns=%ld catchups=%ld | "
+                "mic calls/s=%ld active/s=%ld block=%ld sr=%.0f avail=%.1fms min=%.1fms ratio=%.6f underruns=%ld resyncs=%ld | %s\r\n",
+                tm.wHour, tm.wMinute, tm.wSecond, (long)d->enabled, d->volume * 100.f,
+                (long)(loops - prevLoops), d->hMaxGapUs / 1000.0, (long)d->hSrcCount, (long)(pk - prevPk), d->hFillMs, d->hFillMinMs,
+                (long)d->hUnderruns, (long)d->hCatchups,
+                (long)(calls - prevCalls), (long)(en - prevEn), (long)d->pBlock, d->pSr, d->pAvailMs,
+                d->pAvailMinMs > 1e8f ? -1.f : d->pAvailMinMs, d->pRatio, (long)d->pUnderruns, (long)d->pResyncs,
+                (const char*)d->capturing);
+            prevLoops = loops; prevPk = pk; prevCalls = calls; prevEn = en;
+            d->hMaxGapUs = 0;
+            d->pAvailMinMs = 1e9f;
+            HANDLE f = CreateFileW(kLog, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz;
+                if (GetFileSizeEx(f, &sz) && sz.QuadPart > 2 * 1024 * 1024) {
+                    CloseHandle(f);
+                    f = CreateFileW(kLog, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, 0, nullptr);
+                }
+                DWORD wr;
+                if (f != INVALID_HANDLE_VALUE) { WriteFile(f, line, (DWORD)strlen(line), &wr, nullptr); CloseHandle(f); }
+            }
+        }
 
         if (now - lastIni >= 200) {
             lastIni = now;
@@ -861,7 +935,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
 }
 
 static bool helperRunning() {
-    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, kHelperMutex);
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, helperMutexName().c_str());
     if (h) { CloseHandle(h); return true; }
     return false;
 }
@@ -1354,6 +1428,9 @@ struct Plugin {
     bool synced = false, primed = false;
     int64_t retry = 0;
     Panel* panel = nullptr;
+    // smart gate: open on voice or on music, closed = true digital silence
+    float voiceEnv = 0.f, musicEnv = 0.f, gate = 0.f;
+    int64_t hold = 0;
 
     void process(float** in, float** out, int32_t n) {
         if (in[0] != out[0]) memcpy(out[0], in[0], sizeof(float) * n);
@@ -1361,65 +1438,96 @@ struct Plugin {
 
         if (!buf.sh) {
             retry -= n;
-            if (retry > 0) return;
-            retry = (int64_t)sr;
-            if (!buf.open(false, true)) return;
-            synced = false;
+            if (retry <= 0) {
+                retry = (int64_t)sr;
+                if (buf.open(false, true)) synced = false;
+            }
         }
         MMShared* sh = buf.sh;
-        if (sh->magic != MM_MAGIC2) { buf.close(); return; }
+        if (sh && sh->magic != MM_MAGIC2) { buf.close(); sh = nullptr; }
+        if (!sh) return; // helper never started: leave the mic untouched
+
         if (buf.writable) InterlockedExchange64(&sh->readerTick, (LONG64)GetTickCount64());
+        InterlockedIncrement(&sh->pCalls);
 
-        bool on = alive(&sh->helperTick) && sh->enabled;
-        float* o = out[0];
-        if (!on) {
-            // fade out whatever was playing, then stay idle
-            for (int32_t i = 0; i < n && gain > 1e-4f; i++) { gain *= 0.995f; o[i] = softClip(o[i] + last * gain); }
-            synced = false;
-            return;
-        }
-
+        const bool on = alive(&sh->helperTick) && sh->enabled;
         const uint32_t cap = sh->capFrames;
         const double src = sh->sampleRate ? (double)sh->sampleRate : 48000.0;
         const double target = src * 0.06;                      // 60 ms cushion
         const LONG64 w = InterlockedCompareExchange64(&sh->writePos, 0, 0);
-        double avail = (double)w - readPos;
-        if (!synced || avail < 0 || avail > src * 0.4 || avail > cap / 2) {
-            readPos = std::max(0.0, (double)w - target);      // (re)start: fade in from silence
-            avail = (double)w - readPos;
-            availAvg = avail;
-            synced = true;
-            primed = true;
-            ratio = src / sr;
+
+        if (on) {
+            double avail = (double)w - readPos;
+            InterlockedIncrement(&sh->pEnabledCalls);
+            sh->pBlock = n;
+            sh->pSr = (float)sr;
+            if (!synced || avail < 0 || avail > src * 0.4 || avail > cap / 2) {
+                if (synced) InterlockedIncrement(&sh->pResyncs);
+                readPos = std::max(0.0, (double)w - target);
+                avail = (double)w - readPos;
+                availAvg = avail;
+                synced = true;
+                primed = true;
+                ratio = src / sr;
+            }
+            double blk = (double)n / sr;
+            availAvg += (avail - availAvg) * std::min(1.0, blk / 0.5);
+            double err = (availAvg - target) / target;
+            double want = (src / sr) * (1.0 + std::max(-0.002, std::min(0.002, err * 0.0015)));
+            ratio += (want - ratio) * std::min(1.0, blk / 1.0);
+            if (!primed && avail >= target * 0.75) primed = true;
+            sh->pAvailMs = (float)(availAvg * 1000.0 / src);
+            float am = (float)(avail * 1000.0 / src);
+            if (am < sh->pAvailMinMs) sh->pAvailMinMs = am;
+            sh->pRatio = (float)ratio;
+        } else {
+            synced = false;
         }
-        // drift correction between the helper clock and the mic clock (max 0.2 %)
-        double blk = (double)n / sr;                                       // seconds in this block
-        availAvg += (avail - availAvg) * std::min(1.0, blk / 0.5);           // 0.5 s smoothing
-        double err = (availAvg - target) / target;
-        double want = (src / sr) * (1.0 + std::max(-0.002, std::min(0.002, err * 0.0015)));
-        ratio += (want - ratio) * std::min(1.0, blk / 1.0);                  // 1 s glide
-        if (!primed && avail >= target * 0.75) primed = true;
 
         const float vol = sh->volume;
         const float* d = sh->data;
-        const float gIn = (float)(1.0 - std::exp(-1.0 / (0.005 * sr)));   // 5 ms fade in
-        const float gOut = (float)std::exp(-1.0 / (0.002 * sr));          // 2 ms fade out
+        const float gIn = (float)(1.0 - std::exp(-1.0 / (0.005 * sr)));   // music fade in 5 ms
+        const float gOut = (float)std::exp(-1.0 / (0.002 * sr));          // music fade out 2 ms
+        const float envRel = (float)std::exp(-1.0 / (0.03 * sr));         // level follower 30 ms
+        const float gAtk = (float)(1.0 - std::exp(-1.0 / (0.002 * sr)));  // gate opens in 2 ms
+        const float gRel = (float)(1.0 - std::exp(-1.0 / (0.06 * sr)));   // gate closes in 60 ms
+        const int64_t holdLen = (int64_t)(0.4 * sr);                      // stays open 400 ms after the last sound
+        const float voiceThr = 0.0018f;                                   // -55 dBFS
+        const float musicThr = 0.0003f;                                   // -70 dBFS
+
+        float* o = out[0];
         for (int32_t i = 0; i < n; i++) {
-            int64_t k = (int64_t)readPos;
-            bool ok = primed && k >= SincTable::HALF && k + SincTable::HALF < w &&
-                      k - SincTable::HALF > w - (int64_t)cap + 64;
-            if (ok) {
-                float t = (float)(readPos - (double)k);
-                // mono sum first, then one band-limited interpolation
-                float m = sincAt([&](int j) { size_t q = (size_t)((k + j) % cap) * 2; return 0.5f * (d[q] + d[q + 1]); }, t);
-                last = m * vol;
-                readPos += ratio;
-                gain += (1.f - gain) * gIn;
+            float music = 0.f;
+            if (on) {
+                int64_t k = (int64_t)readPos;
+                bool ok = primed && k >= SincTable::HALF && k + SincTable::HALF < w &&
+                          k - SincTable::HALF > w - (int64_t)cap + 64;
+                if (ok) {
+                    float t = (float)(readPos - (double)k);
+                    float m = sincAt([&](int j) { size_t q = (size_t)((k + j) % cap) * 2; return 0.5f * (d[q] + d[q + 1]); }, t);
+                    last = m * vol;
+                    readPos += ratio;
+                    gain += (1.f - gain) * gIn;
+                } else {
+                    if (primed) InterlockedIncrement(&sh->pUnderruns);
+                    primed = false;
+                    gain *= gOut;
+                }
             } else {
-                primed = false;
                 gain *= gOut;
             }
-            o[i] = softClip(o[i] + last * gain);
+            music = last * gain;
+
+            float voice = o[i];
+            voiceEnv = std::max(std::fabs(voice), voiceEnv * envRel);
+            musicEnv = std::max(std::fabs(music), musicEnv * envRel);
+            if (voiceEnv > voiceThr || musicEnv > musicThr) hold = holdLen;
+            else if (hold > 0) hold--;
+            float tg = hold > 0 ? 1.f : 0.f;
+            gate += (tg - gate) * (tg > gate ? gAtk : gRel);
+
+            float y = (voice + music) * gate;
+            o[i] = gate < 1e-4f ? 0.f : softClip(y);
         }
     }
 };
