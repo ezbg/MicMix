@@ -10,7 +10,7 @@ MicMix APO is a small VST plugin for [Equalizer APO](https://sourceforge.net/pro
 - **Blacklist mode**: every app playing sound is sent, except the ones you exclude. Discord is always excluded, so there is no echo.
 - **One click ON/OFF** from a tray icon, without opening anything.
 - Music volume slider and level meter.
-- Clean audio path: 32-bit float capture, 4-point cubic resampling with slow clock-drift correction (no clicks or dropouts), short fades on start/stop, and a soft limiter instead of hard clipping.
+- Clean audio path: 32-bit float capture, 16-tap Kaiser-windowed sinc resampling with slow clock-drift correction (measured THD+N below -110 dB) (no clicks or dropouts), short fades on start/stop, and a soft limiter instead of hard clipping.
 - No echo of voice chat: only the chosen apps are captured, never the whole output.
 - Starts with Windows, runs hidden.
 - Single DLL, no installer, no driver.

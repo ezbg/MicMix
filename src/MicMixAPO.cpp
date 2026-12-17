@@ -42,6 +42,7 @@ typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
 #endif
 #include <cstdint>
 #include <cstring>
+#define _USE_MATH_DEFINES
 #include <cmath>
 #include <cstddef>
 #include <string>
@@ -394,6 +395,43 @@ static HRESULT openLoopback(DWORD pid, HANDLE evt, IAudioClient** outClient, IAu
     return S_OK;
 }
 
+// Band-limited fractional-delay interpolation: 16-tap Kaiser-windowed sinc, 512 phases
+// with linear blending between phases (studio-grade, far below audibility).
+struct SincTable {
+    static const int TAPS = 16, HALF = 8, PHASES = 512;
+    float h[PHASES + 1][TAPS];
+    SincTable() {
+        const double beta = 9.0, cutoff = 0.98;
+        auto bessel0 = [](double x) { double s = 1, t = 1; for (int k = 1; k < 30; k++) { t *= (x / (2 * k)) * (x / (2 * k)); s += t; } return s; };
+        double i0b = bessel0(beta);
+        for (int p = 0; p <= PHASES; p++) {
+            double frac = (double)p / PHASES, sum = 0;
+            for (int j = 0; j < TAPS; j++) {
+                double x = (j - (HALF - 1)) - frac;              // distance from the output point
+                double sx = x == 0 ? 1.0 : std::sin(M_PI * cutoff * x) / (M_PI * x) / cutoff;
+                double r = x / HALF;
+                double win = std::fabs(r) >= 1 ? 0 : bessel0(beta * std::sqrt(1 - r * r)) / i0b;
+                h[p][j] = (float)(sx * win);
+                sum += h[p][j];
+            }
+            for (int j = 0; j < TAPS; j++) h[p][j] = (float)(h[p][j] / sum);
+        }
+    }
+    static const SincTable& get() { static SincTable t; return t; }
+};
+// s(i) returns sample at relative index i (i = -7 .. +8 around position k), t in [0,1)
+template <class F> static inline float sincAt(F s, float t) {
+    const SincTable& T = SincTable::get();
+    float fp = t * SincTable::PHASES;
+    int p = (int)fp;
+    float a = fp - p;
+    const float* h0 = T.h[p];
+    const float* h1 = T.h[p + 1];
+    float acc = 0.f;
+    for (int j = 0; j < SincTable::TAPS; j++) acc += s(j - (SincTable::HALF - 1)) * (h0[j] + (h1[j] - h0[j]) * a);
+    return acc;
+}
+
 // 4-point Catmull-Rom interpolation (clean for ratios near 1.0)
 static inline float cubic(float p0, float p1, float p2, float p3, float t) {
     return p1 + 0.5f * t * (p2 - p0 + t * (2.f * p0 - 5.f * p1 + 4.f * p2 - p3 + t * (3.f * (p1 - p2) + p3 - p0)));
@@ -418,19 +456,20 @@ public:
     }
     double fill() const { return (double)(buf_.size() / 2) - pos_; }
     void pullAdd(float* out, size_t n) {
-        double err = (fill() - kTarget) / kTarget;
-        double want = 1.0 + std::max(-0.002, std::min(0.002, err * 0.002));
-        ratio_ += (want - ratio_) * 0.05;
+        // slow, smoothed control loop: follows clock drift, ignores packet jitter
+        fillAvg_ += (fill() - fillAvg_) * 0.004;
+        double err = (fillAvg_ - kTarget) / kTarget;
+        double want = 1.0 + std::max(-0.002, std::min(0.002, err * 0.0015));
+        ratio_ += (want - ratio_) * 0.004;
         if (!primed_ && fill() >= kTarget) primed_ = true;
         size_t frames = buf_.size() / 2;
         for (size_t i = 0; i < n; i++) {
             size_t k = (size_t)pos_;
-            bool ok = primed_ && k + 2 < frames;
+            bool ok = primed_ && k + SincTable::HALF < frames;
             if (ok) {
                 float t = (float)(pos_ - (double)k);
-                size_t k0 = k ? k - 1 : 0;
                 for (int c = 0; c < 2; c++)
-                    last_[c] = cubic(buf_[k0 * 2 + c], buf_[k * 2 + c], buf_[(k + 1) * 2 + c], buf_[(k + 2) * 2 + c], t);
+                    last_[c] = sincAt([&](int j) { long q = (long)k + j; return q < 0 ? 0.f : buf_[(size_t)q * 2 + c]; }, t);
                 pos_ += ratio_;
                 gain_ += (1.f - gain_) * 0.004f;   // ~5 ms fade in
             } else {
@@ -441,12 +480,12 @@ public:
             out[i * 2 + 1] += last_[1] * gain_;
         }
         size_t used = (size_t)pos_;
-        if (used > 2) dropFront(used - 1);
+        if (used > SincTable::HALF + 2) dropFront(used - SincTable::HALF - 1);
     }
 private:
     static constexpr double kTarget = SR * 0.03; // 30 ms cushion
     std::vector<float> buf_;
-    double pos_ = 0.0, ratio_ = 1.0;
+    double pos_ = 0.0, ratio_ = 1.0, fillAvg_ = kTarget;
     float gain_ = 0.f, last_[2] = {0.f, 0.f};
     bool primed_ = false;
     void dropFront(size_t frames) {
@@ -1259,7 +1298,7 @@ struct Plugin {
     AEffect fx;
     double sr = 48000.0;
     SharedFile buf;
-    double readPos = 0.0, ratio = 1.0;
+    double readPos = 0.0, ratio = 1.0, availAvg = 0.0;
     float gain = 0.f, last = 0.f;
     bool synced = false, primed = false;
     int64_t retry = 0;
@@ -1297,14 +1336,17 @@ struct Plugin {
         if (!synced || avail < 0 || avail > src * 0.3 || avail > cap / 2) {
             readPos = std::max(0.0, (double)w - target);      // (re)start: fade in from silence
             avail = (double)w - readPos;
+            availAvg = avail;
             synced = true;
             primed = true;
             ratio = src / sr;
         }
         // drift correction between the helper clock and the mic clock (max 0.2 %)
-        double err = (avail - target) / target;
-        double want = (src / sr) * (1.0 + std::max(-0.002, std::min(0.002, err * 0.002)));
-        ratio += (want - ratio) * 0.1;
+        double blk = (double)n / sr;                                       // seconds in this block
+        availAvg += (avail - availAvg) * std::min(1.0, blk / 0.5);           // 0.5 s smoothing
+        double err = (availAvg - target) / target;
+        double want = (src / sr) * (1.0 + std::max(-0.002, std::min(0.002, err * 0.0015)));
+        ratio += (want - ratio) * std::min(1.0, blk / 1.0);                  // 1 s glide
         if (!primed && avail >= target * 0.75) primed = true;
 
         const float vol = sh->volume;
@@ -1313,14 +1355,13 @@ struct Plugin {
         const float gOut = (float)std::exp(-1.0 / (0.002 * sr));          // 2 ms fade out
         for (int32_t i = 0; i < n; i++) {
             int64_t k = (int64_t)readPos;
-            bool ok = primed && k >= 1 && k + 2 < w && k - 1 > w - (int64_t)cap + 64;
+            bool ok = primed && k >= SincTable::HALF && k + SincTable::HALF < w &&
+                      k - SincTable::HALF > w - (int64_t)cap + 64;
             if (ok) {
                 float t = (float)(readPos - (double)k);
-                size_t i0 = (size_t)((k - 1) % cap) * 2, i1 = (size_t)(k % cap) * 2;
-                size_t i2 = (size_t)((k + 1) % cap) * 2, i3 = (size_t)((k + 2) % cap) * 2;
-                float l = cubic(d[i0], d[i1], d[i2], d[i3], t);
-                float r = cubic(d[i0 + 1], d[i1 + 1], d[i2 + 1], d[i3 + 1], t);
-                last = 0.5f * (l + r) * vol;
+                // mono sum first, then one band-limited interpolation
+                float m = sincAt([&](int j) { size_t q = (size_t)((k + j) % cap) * 2; return 0.5f * (d[q] + d[q + 1]); }, t);
+                last = m * vol;
                 readPos += ratio;
                 gain += (1.f - gain) * gIn;
             } else {
