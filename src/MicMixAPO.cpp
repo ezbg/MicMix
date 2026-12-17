@@ -853,6 +853,30 @@ static std::string jsonScalar(const std::string& j, const char* key) {
     while (e < j.size() && j[e] != ',' && j[e] != '}') e++;
     return j.substr(p, e - p);
 }
+// voice settings without the device lists
+static std::string stripDevices(std::string d) {
+    for (const char* k : {"\"input\":", "\"output\":"}) {
+        size_t p = d.find(k);
+        if (p == std::string::npos) continue;
+        size_t b = d.find('{', p); if (b == std::string::npos) continue;
+        int depth = 0; size_t e = b;
+        for (; e < d.size(); e++) { if (d[e] == '{') depth++; else if (d[e] == '}' && --depth == 0) break; }
+        size_t end = e + 1; if (end < d.size() && d[end] == ',') end++;
+        d.erase(p, end - p);
+    }
+    return d;
+}
+static std::string minimalMode(const std::string& saved);
+static std::string jsonObj(const std::string& j, const std::string& key);
+static std::string snapshotOf(const std::string& data) {
+    std::string a = jsonScalar(data, "automatic_gain_control"), e = jsonScalar(data, "echo_cancellation"),
+                n = jsonScalar(data, "noise_suppression");
+    std::string m = "{";
+    if (!a.empty()) m += "\"automatic_gain_control\":" + a + ",";
+    if (!e.empty()) m += "\"echo_cancellation\":" + e + ",";
+    if (!n.empty()) m += "\"noise_suppression\":" + n + ",";
+    return m + "\"mode\":" + minimalMode(jsonObj(data, "mode")) + "}";
+}
 static std::string minimalMode(const std::string& saved) {
     if (saved.empty() || looksLikeOurs(saved)) return "{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":true}";
     std::string type = jsonScalar(saved, "type"), at = jsonScalar(saved, "auto_threshold"),
@@ -1018,41 +1042,60 @@ private:
         }
         return true;
     }
+    // Studio = no voice processing at all: music already goes through, so nothing to change
+    static bool isStudio(const std::string& data) {
+        return jsonScalar(data, "automatic_gain_control") == "false" && jsonScalar(data, "echo_cancellation") == "false" &&
+               jsonScalar(data, "noise_suppression") == "false";
+    }
     void openMic() {
         std::string reply;
-        // 1) remember the user's own voice-activity settings (never our own forced state)
+        bool ok = command("GET_VOICE_SETTINGS", "{}", reply, 5000);
+        std::string data = jsonObj(reply, "data");
+        dlog(std::string("GET before open: ") + (ok ? "" : "FAILED ") + clip(stripDevices(ok ? data : reply), 900));
         if (regGet(L"DiscordRestorePending") != L"1") {
-            bool ok = command("GET_VOICE_SETTINGS", "{}", reply, 5000);
-            std::string mode = jsonObj(jsonObj(reply, "data"), "mode");
-            dlog(std::string("GET before open: ") + (ok ? "ok " : "FAILED ") + clip(ok ? mode : reply));
-            if (ok && !mode.empty() && !looksLikeOurs(mode)) { regSet(L"DiscordSavedMode", widen(mode)); dlog("saved: " + mode); }
-            else { regSet(L"DiscordSavedMode", L""); dlog("nothing valid to save: will restore automatic sensitivity"); }
+            std::string snap = (ok && !looksLikeOurs(jsonObj(data, "mode"))) ? snapshotOf(data) : "";
+            regSet(L"DiscordSavedFull", widen(snap));
+            dlog("saved: " + (snap.empty() ? std::string("(nothing valid, will restore automatic sensitivity)") : snap));
         }
-        // 2) the only change: manual threshold at -100 dB = mic fully open
-        if (!command("SET_VOICE_SETTINGS",
-                     "{\"mode\":{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":false,\"threshold\":-100}}", reply, 5000)) {
+        studio_ = false;
+        // open: manual threshold -100 dB. Voice isolation / noise suppression would still eat the
+        // instrumentals, so they are switched off too (this makes Discord show "Custom").
+        std::string args = "{\"echo_cancellation\":false,\"noise_suppression\":false,"
+                           "\"mode\":{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":false,\"threshold\":-100}}";
+        regSet(L"DiscordRestorePending", L"1");
+        if (!command("SET_VOICE_SETTINGS", args, reply, 5000)) {
             lastError = "set_voice_settings: " + reply.substr(0, 200);
             dlog("OPEN FAILED: " + clip(reply));
-            disconnect(); state = DS_ERROR; return;
+            restore(); disconnect(); state = DS_ERROR; return;
         }
-        dlog("mic opened (manual -100 dB)");
-        regSet(L"DiscordRestorePending", L"1");
+        std::string check;
+        if (command("GET_VOICE_SETTINGS", "{}", check, 5000)) dlog("mic opened, Discord now: " + clip(stripDevices(jsonObj(check, "data")), 900));
         lastError.clear();
         state = DS_OPEN;
     }
     // writes back exactly what was saved before opening the mic
     void restore() {
         if (regGet(L"DiscordRestorePending") != L"1") return;
-        std::string mode = minimalMode(narrow(regGet(L"DiscordSavedMode")));
+        std::string snap = narrow(regGet(L"DiscordSavedFull"));
+        if (snap.empty()) snap = "{\"mode\":" + minimalMode("") + "}";
         std::string reply;
-        bool ok = command("SET_VOICE_SETTINGS", "{\"mode\":" + mode + "}", reply, 5000);
-        dlog(std::string("restore SET ") + (ok ? "ok: " : "FAILED: ") + clip(mode) + " -> " + clip(reply));
+        bool ok = command("SET_VOICE_SETTINGS", snap, reply, 5000);
+        dlog(std::string("restore SET ") + (ok ? "ok: " : "FAILED: ") + clip(snap) + (ok ? "" : " -> " + clip(reply)));
         std::string check;
-        if (command("GET_VOICE_SETTINGS", "{}", check, 5000)) dlog("after restore Discord has: " + clip(jsonObj(jsonObj(check, "data"), "mode")));
-        else dlog("verify GET failed: " + clip(check));
+        if (command("GET_VOICE_SETTINGS", "{}", check, 5000)) dlog("after restore Discord has: " + clip(stripDevices(jsonObj(check, "data")), 900));
         if (ok || reply.find("\"code\":4000") != std::string::npos) regSet(L"DiscordRestorePending", L"0");
         if (!ok) lastError = "restore: " + reply.substr(0, 200);
     }
+public:
+    // debug: log what Discord currently reports
+    void dump() {
+        bool was = pipe_ != INVALID_HANDLE_VALUE;
+        if (!was && !connectAuth(false)) { dlog("dump: cannot connect"); return; }
+        std::string r;
+        if (command("GET_VOICE_SETTINGS", "{}", r, 5000)) dlog("dump: " + clip(stripDevices(jsonObj(r, "data")), 1500));
+        if (!was) disconnect();
+    }
+    bool studio_ = false;
 };
 
 // Windows 11 ignores timeBeginPeriod for processes without a visible window and may
@@ -1307,8 +1350,20 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
     std::thread discord([&] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         DiscordLink link;
+        DWORD lastCmd = 0; bool forceOn = false;
         while (!discQuit) {
-            link.update(discWant);
+            if (GetTickCount() - lastCmd > 1000) {
+                lastCmd = GetTickCount();
+                HANDLE f = CreateFileW(L"C:\\ProgramData\\MicMix\\discord.cmd", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (f != INVALID_HANDLE_VALUE) {
+                    char b[16] = {}; DWORD n = 0; ReadFile(f, b, 15, &n, nullptr);
+                    std::string c(b, n);
+                    forceOn = c.rfind("on", 0) == 0;
+                    if (c.rfind("dump", 0) == 0) { SetFilePointer(f, 0, nullptr, FILE_BEGIN); SetEndOfFile(f); CloseHandle(f); f = INVALID_HANDLE_VALUE; link.dump(); }
+                    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+                } else forceOn = false;
+            }
+            link.update(discWant || forceOn);
             shp->dState = link.state;
             Sleep(100);
         }
