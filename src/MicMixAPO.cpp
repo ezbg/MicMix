@@ -317,27 +317,11 @@ private:
     LONG ref_ = 1;
 };
 
-static HRESULT openLoopback(DWORD pid, HANDLE evt, IAudioClient** outClient, IAudioCaptureClient** outCap) {
-    AUDIOCLIENT_ACTIVATION_PARAMS ap = {};
-    ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
-    ap.ProcessLoopbackParams.TargetProcessId = pid;
-    ap.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
-    PROPVARIANT pv;
-    PropVariantInit(&pv);
-    pv.vt = VT_BLOB;
-    pv.blob.cbSize = sizeof(ap);
-    pv.blob.pBlobData = (BYTE*)&ap;
-
-    ActivateHandler* h = new ActivateHandler();
-    IActivateAudioInterfaceAsyncOperation* op = nullptr;
-    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, h, &op);
-    if (SUCCEEDED(hr)) hr = WaitForSingleObject(h->done, 5000) == WAIT_OBJECT_0 ? h->hr : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+static HRESULT activateLoopback(DWORD pid, IAudioClient** out);
+static HRESULT openLoopbackPcm16(DWORD pid, HANDLE evt, IAudioClient** outClient, IAudioCaptureClient** outCap) {
     IAudioClient* ac = nullptr;
-    if (SUCCEEDED(hr) && h->client) { ac = h->client; ac->AddRef(); }
-    SafeRelease(op);
-    h->Release();
-    if (FAILED(hr) || !ac) { SafeRelease(ac); return FAILED(hr) ? hr : E_FAIL; }
-
+    HRESULT hr = activateLoopback(pid, &ac);
+    if (FAILED(hr)) return hr;
     WAVEFORMATEX wf = {};
     wf.wFormatTag = WAVE_FORMAT_PCM;
     wf.nChannels = 2;
@@ -357,31 +341,119 @@ static HRESULT openLoopback(DWORD pid, HANDLE evt, IAudioClient** outClient, IAu
     *outCap = cap;
     return S_OK;
 }
+static HRESULT activateLoopback(DWORD pid, IAudioClient** out) {
+    AUDIOCLIENT_ACTIVATION_PARAMS ap = {};
+    ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    ap.ProcessLoopbackParams.TargetProcessId = pid;
+    ap.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof(ap);
+    pv.blob.pBlobData = (BYTE*)&ap;
 
-class Fifo {
+    ActivateHandler* h = new ActivateHandler();
+    IActivateAudioInterfaceAsyncOperation* op = nullptr;
+    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, h, &op);
+    if (SUCCEEDED(hr)) hr = WaitForSingleObject(h->done, 5000) == WAIT_OBJECT_0 ? h->hr : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    IAudioClient* ac = nullptr;
+    if (SUCCEEDED(hr) && h->client) { ac = h->client; ac->AddRef(); }
+    SafeRelease(op);
+    h->Release();
+    if (FAILED(hr) || !ac) { SafeRelease(ac); return FAILED(hr) ? hr : E_FAIL; }
+    *out = ac;
+    return S_OK;
+}
+static HRESULT openLoopback(DWORD pid, HANDLE evt, IAudioClient** outClient, IAudioCaptureClient** outCap, bool* isFloat) {
+    IAudioClient* ac = nullptr;
+    HRESULT hr = activateLoopback(pid, &ac);
+    *isFloat = false;
+    if (FAILED(hr)) return hr;
+    WAVEFORMATEX wf = {};
+    wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    wf.nChannels = 2;
+    wf.nSamplesPerSec = SR;
+    wf.wBitsPerSample = 32;
+    wf.nBlockAlign = 8;
+    wf.nAvgBytesPerSec = SR * 8;
+    const DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+    hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0, &wf, nullptr);
+    *isFloat = SUCCEEDED(hr);
+    if (FAILED(hr)) {
+        // some builds only accept integer PCM for process loopback: reactivate and use 16-bit
+        SafeRelease(ac);
+        return openLoopbackPcm16(pid, evt, outClient, outCap);
+    }
+    if (SUCCEEDED(hr)) hr = ac->SetEventHandle(evt);
+    IAudioCaptureClient* cap = nullptr;
+    if (SUCCEEDED(hr)) hr = ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cap);
+    if (SUCCEEDED(hr)) hr = ac->Start();
+    if (FAILED(hr)) { SafeRelease(cap); SafeRelease(ac); return hr; }
+    *outClient = ac;
+    *outCap = cap;
+    return S_OK;
+}
+
+// 4-point Catmull-Rom interpolation (clean for ratios near 1.0)
+static inline float cubic(float p0, float p1, float p2, float p3, float t) {
+    return p1 + 0.5f * t * (p2 - p0 + t * (2.f * p0 - 5.f * p1 + 4.f * p2 - p3 + t * (3.f * (p1 - p2) + p3 - p0)));
+}
+// Smooth limiter: transparent below -1.4 dBFS, rounds peaks instead of hard clipping
+static inline float softClip(float x) {
+    const float t = 0.85f;
+    float a = std::fabs(x);
+    if (a <= t) return x;
+    float y = t + (1.f - t) * std::tanh((a - t) / (1.f - t));
+    return x < 0 ? -y : y;
+}
+
+// Elastic buffer between an app's audio clock and ours.
+// Cubic resampling + slow drift correction (max 0.2 %, about 3 cents: inaudible),
+// fade in/out on start and on dropouts so there are no clicks.
+class Elastic {
 public:
-    explicit Fifo(size_t cap) : buf_(cap) {}
-    size_t size() const { return n_; }
-    void push(const float* d, size_t cnt) {
-        for (size_t i = 0; i < cnt; i++) {
-            if (n_ == buf_.size()) { r_ = (r_ + 1) % buf_.size(); n_--; }
-            buf_[w_] = d[i]; w_ = (w_ + 1) % buf_.size(); n_++;
+    void push(const float* st, size_t frames) {
+        buf_.insert(buf_.end(), st, st + frames * 2);
+        if (fill() > SR * 0.25) dropFront((size_t)(fill() - kTarget)); // way too far behind: catch up once
+    }
+    double fill() const { return (double)(buf_.size() / 2) - pos_; }
+    void pullAdd(float* out, size_t n) {
+        double err = (fill() - kTarget) / kTarget;
+        double want = 1.0 + std::max(-0.002, std::min(0.002, err * 0.002));
+        ratio_ += (want - ratio_) * 0.05;
+        if (!primed_ && fill() >= kTarget) primed_ = true;
+        size_t frames = buf_.size() / 2;
+        for (size_t i = 0; i < n; i++) {
+            size_t k = (size_t)pos_;
+            bool ok = primed_ && k + 2 < frames;
+            if (ok) {
+                float t = (float)(pos_ - (double)k);
+                size_t k0 = k ? k - 1 : 0;
+                for (int c = 0; c < 2; c++)
+                    last_[c] = cubic(buf_[k0 * 2 + c], buf_[k * 2 + c], buf_[(k + 1) * 2 + c], buf_[(k + 2) * 2 + c], t);
+                pos_ += ratio_;
+                gain_ += (1.f - gain_) * 0.004f;   // ~5 ms fade in
+            } else {
+                primed_ = false;                    // wait for a full cushion before resuming
+                gain_ *= 0.99f;                     // ~2 ms fade out on the last sample
+            }
+            out[i * 2] += last_[0] * gain_;
+            out[i * 2 + 1] += last_[1] * gain_;
         }
-    }
-    void addTo(float* d, size_t cnt) { // pops and adds into d
-        size_t k = std::min(cnt, n_);
-        for (size_t i = 0; i < k; i++) { d[i] += buf_[r_]; r_ = (r_ + 1) % buf_.size(); }
-        n_ -= k;
-    }
-    void dropTo(size_t keep) {
-        keep &= ~(size_t)1;
-        if (n_ <= keep) return;
-        r_ = (r_ + (n_ - keep)) % buf_.size();
-        n_ = keep;
+        size_t used = (size_t)pos_;
+        if (used > 2) dropFront(used - 1);
     }
 private:
+    static constexpr double kTarget = SR * 0.03; // 30 ms cushion
     std::vector<float> buf_;
-    size_t r_ = 0, w_ = 0, n_ = 0;
+    double pos_ = 0.0, ratio_ = 1.0;
+    float gain_ = 0.f, last_[2] = {0.f, 0.f};
+    bool primed_ = false;
+    void dropFront(size_t frames) {
+        frames = std::min(frames, buf_.size() / 2);
+        buf_.erase(buf_.begin(), buf_.begin() + frames * 2);
+        pos_ = std::max(0.0, pos_ - (double)frames);
+    }
 };
 
 // =============================================================== drawing helpers (GDI+, dark theme)
@@ -455,7 +527,8 @@ struct Source {
     IAudioClient* client = nullptr;
     IAudioCaptureClient* cap = nullptr;
     HANDLE evt = nullptr;
-    Fifo fifo{SR * 2};
+    bool isFloat = false;
+    Elastic el;
     ~Source() {
         if (client) client->Stop();
         SafeRelease(cap);
@@ -619,7 +692,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
                 s->exe = e;
                 s->pid = pid;
                 s->evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (SUCCEEDED(openLoopback(pid, s->evt, &s->client, &s->cap))) srcs.push_back(std::move(s));
+                if (SUCCEEDED(openLoopback(pid, s->evt, &s->client, &s->cap, &s->isFloat))) srcs.push_back(std::move(s));
             }
             std::string names;
             for (auto& s : srcs) {
@@ -642,13 +715,16 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
                 if (FAILED(hr)) break;
                 conv.assign((size_t)fr * 2, 0.f);
                 if (!(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                    const int16_t* p = (const int16_t*)d;
-                    for (size_t k = 0; k < conv.size(); k++) conv[k] = p[k] / 32768.f;
+                    if (s.isFloat) {
+                        memcpy(conv.data(), d, conv.size() * sizeof(float));
+                    } else {
+                        const int16_t* p = (const int16_t*)d;
+                        for (size_t k = 0; k < conv.size(); k++) conv[k] = p[k] / 32768.f;
+                    }
                 }
-                s.fifo.push(conv.data(), conv.size());
+                s.el.push(conv.data(), fr);
                 s.cap->ReleaseBuffer(fr);
             }
-            if (s.fifo.size() > SR * 2 * 12 / 100) s.fifo.dropTo(SR * 2 * 4 / 100);
             if (FAILED(hr)) srcs.erase(srcs.begin() + i);
             else i++;
         }
@@ -660,7 +736,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
         size_t n = (size_t)due;
         if (n > 0) {
             mix.assign(n * 2, 0.f);
-            for (auto& s : srcs) s->fifo.addTo(mix.data(), n * 2);
+            for (auto& s : srcs) s->el.pullAdd(mix.data(), n);
             float vol = buf.sh->volume, pk = 0.f;
             LONG64 w = buf.sh->writePos;
             for (size_t k = 0; k < n; k++) {
@@ -1183,8 +1259,9 @@ struct Plugin {
     AEffect fx;
     double sr = 48000.0;
     SharedFile buf;
-    double readPos = 0.0;
-    bool synced = false;
+    double readPos = 0.0, ratio = 1.0;
+    float gain = 0.f, last = 0.f;
+    bool synced = false, primed = false;
     int64_t retry = 0;
     Panel* panel = nullptr;
 
@@ -1202,30 +1279,55 @@ struct Plugin {
         MMShared* sh = buf.sh;
         if (sh->magic != MM_MAGIC2) { buf.close(); return; }
         if (buf.writable) InterlockedExchange64(&sh->readerTick, (LONG64)GetTickCount64());
-        if (!alive(&sh->helperTick) || !sh->enabled) { synced = false; return; }
+
+        bool on = alive(&sh->helperTick) && sh->enabled;
+        float* o = out[0];
+        if (!on) {
+            // fade out whatever was playing, then stay idle
+            for (int32_t i = 0; i < n && gain > 1e-4f; i++) { gain *= 0.995f; o[i] = softClip(o[i] + last * gain); }
+            synced = false;
+            return;
+        }
 
         const uint32_t cap = sh->capFrames;
         const double src = sh->sampleRate ? (double)sh->sampleRate : 48000.0;
-        const double step = src / sr;
+        const double target = src * 0.04;                      // 40 ms cushion
         const LONG64 w = InterlockedCompareExchange64(&sh->writePos, 0, 0);
         double avail = (double)w - readPos;
-        if (!synced || avail < 0 || avail > src * 0.15 || avail > cap / 2) {
-            readPos = std::max(0.0, (double)w - src * 0.04);
+        if (!synced || avail < 0 || avail > src * 0.3 || avail > cap / 2) {
+            readPos = std::max(0.0, (double)w - target);      // (re)start: fade in from silence
+            avail = (double)w - readPos;
             synced = true;
+            primed = true;
+            ratio = src / sr;
         }
+        // drift correction between the helper clock and the mic clock (max 0.2 %)
+        double err = (avail - target) / target;
+        double want = (src / sr) * (1.0 + std::max(-0.002, std::min(0.002, err * 0.002)));
+        ratio += (want - ratio) * 0.1;
+        if (!primed && avail >= target * 0.75) primed = true;
+
         const float vol = sh->volume;
         const float* d = sh->data;
-        float* o = out[0];
+        const float gIn = (float)(1.0 - std::exp(-1.0 / (0.005 * sr)));   // 5 ms fade in
+        const float gOut = (float)std::exp(-1.0 / (0.002 * sr));          // 2 ms fade out
         for (int32_t i = 0; i < n; i++) {
-            int64_t idx = (int64_t)readPos;
-            if (idx + 1 >= w) break;
-            double frac = readPos - (double)idx;
-            size_t a = (size_t)(idx % cap) * 2, b = (size_t)((idx + 1) % cap) * 2;
-            float l = (float)(d[a] + (d[b] - d[a]) * frac);
-            float r = (float)(d[a + 1] + (d[b + 1] - d[a + 1]) * frac);
-            float s = o[i] + 0.5f * (l + r) * vol;
-            o[i] = s > 1.f ? 1.f : (s < -1.f ? -1.f : s);
-            readPos += step;
+            int64_t k = (int64_t)readPos;
+            bool ok = primed && k >= 1 && k + 2 < w && k - 1 > w - (int64_t)cap + 64;
+            if (ok) {
+                float t = (float)(readPos - (double)k);
+                size_t i0 = (size_t)((k - 1) % cap) * 2, i1 = (size_t)(k % cap) * 2;
+                size_t i2 = (size_t)((k + 1) % cap) * 2, i3 = (size_t)((k + 2) % cap) * 2;
+                float l = cubic(d[i0], d[i1], d[i2], d[i3], t);
+                float r = cubic(d[i0 + 1], d[i1 + 1], d[i2 + 1], d[i3 + 1], t);
+                last = 0.5f * (l + r) * vol;
+                readPos += ratio;
+                gain += (1.f - gain) * gIn;
+            } else {
+                primed = false;
+                gain *= gOut;
+            }
+            o[i] = softClip(o[i] + last * gain);
         }
     }
 };

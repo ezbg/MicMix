@@ -10,6 +10,7 @@ MicMix APO is a small VST plugin for [Equalizer APO](https://sourceforge.net/pro
 - **Blacklist mode**: every app playing sound is sent, except the ones you exclude. Discord is always excluded, so there is no echo.
 - **One click ON/OFF** from a tray icon, without opening anything.
 - Music volume slider and level meter.
+- Clean audio path: 32-bit float capture, 4-point cubic resampling with slow clock-drift correction (no clicks or dropouts), short fades on start/stop, and a soft limiter instead of hard clipping.
 - No echo of voice chat: only the chosen apps are captured, never the whole output.
 - Starts with Windows, runs hidden.
 - Single DLL, no installer, no driver.
@@ -61,6 +62,14 @@ The code is a single file (`src/MicMixAPO.cpp`) with a minimal VST2 interface wr
 2. Right click the tray icon > *Exit MicMix capture*.
 3. Delete the `MicMixHelper` value in `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
 4. Delete `C:\ProgramData\MicMix` and the DLL.
+
+## Best quality in Discord
+
+Discord is tuned for speech, so set it up for music:
+
+- Voice & Video > **Noise suppression: None**, **Echo cancellation: off**, **Automatic gain control: off**.
+- Input sensitivity: set manually and low, or use push to talk while music plays.
+- Server owners: raise the voice channel **bitrate** (96 kbps, or more with boosts).
 
 ## Troubleshooting
 
