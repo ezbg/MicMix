@@ -66,6 +66,17 @@ The code is a single file (`src/MicMixAPO.cpp`) with a minimal VST2 interface wr
 3. Delete the `MicMixHelper` value in `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
 4. Delete `C:\ProgramData\MicMix` and the DLL.
 
+## Discord auto open-mic
+
+Discord's voice detection cuts instrumental music (it only lets speech through). MicMix can open your mic only while music plays, and give you back your normal settings when it stops:
+
+1. Create an application at https://discord.com/developers/applications (you are automatically its tester).
+2. In **OAuth2**, copy the **Client ID** and **Client Secret**, and add `http://localhost` to **Redirects**.
+3. Paste both into the MicMix panel and keep *Discord: open the mic automatically while music plays* on.
+4. The first time music plays, Discord asks you to authorize MicMix. Click **Authorize** once.
+
+While music plays, MicMix switches voice activity to a manual threshold of -100 dB through Discord's local RPC. When the music stops for 4 s (or MicMix is OFF), it disconnects and Discord restores your previous settings by itself. Credentials and tokens are stored in `HKCU\Software\MicMix`.
+
 ## Best quality in Discord
 
 Discord is tuned for speech, so set it up for music:

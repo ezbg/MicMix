@@ -58,6 +58,7 @@ typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
 #include <uxtheme.h>
 namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
+#include <winhttp.h>
 
 static HINSTANCE g_inst = nullptr;
 static bool g_inAudioEngine = false; // true when loaded by audiodg.exe
@@ -91,7 +92,8 @@ struct MMShared {
     volatile float hFillMs, hFillMinMs;
     volatile LONG pCalls, pBlock, pUnderruns, pResyncs, pEnabledCalls;            // plugin (audio engine)
     volatile float pAvailMs, pAvailMinMs, pRatio, pSr;
-    uint8_t diagPad[256 - 17 * 4];
+    volatile LONG dState;                                                          // Discord auto open-mic state
+    uint8_t diagPad[256 - 18 * 4];
     float data[1];                                   // 512
 };
 #pragma pack(pop)
@@ -722,6 +724,243 @@ static void killOtherHelpers() {
 }
 
 
+// ---------------------------------------------------------------- Discord auto open-mic (local RPC)
+// While music plays, MicMix connects to the Discord client over local RPC and switches voice
+// activity to a manual threshold of -100 dB (mic fully open). When the music stops, it simply
+// disconnects: Discord itself restores the exact settings that were there before.
+// Credentials (your own Discord application) are stored per user in HKCU\Software\MicMix.
+
+static const wchar_t* kRegKey = L"Software\\MicMix";
+static std::wstring regGet(const wchar_t* name) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return L"";
+    wchar_t buf[2048];
+    DWORD sz = sizeof(buf), type = 0;
+    std::wstring out;
+    if (RegQueryValueExW(k, name, nullptr, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS && type == REG_SZ)
+        out.assign(buf, wcsnlen(buf, sz / sizeof(wchar_t)));
+    RegCloseKey(k);
+    return out;
+}
+static void regSet(const wchar_t* name, const std::wstring& v) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+static std::string narrow(const std::wstring& w) {
+    std::string s;
+    for (wchar_t c : w) if (c < 128) s += (char)c;
+    return s;
+}
+static std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+static std::string trimS(std::string s) {
+    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+    while (!s.empty() && isspace((unsigned char)s.front())) s.erase(s.begin());
+    return s;
+}
+// tiny JSON helpers (enough for the few fields we read)
+static std::string jsonStr(const std::string& j, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    size_t p = j.find(pat);
+    if (p == std::string::npos) return "";
+    p = j.find(':', p + pat.size());
+    if (p == std::string::npos) return "";
+    p = j.find('"', p);
+    if (p == std::string::npos) return "";
+    size_t e = j.find('"', p + 1);
+    if (e == std::string::npos) return "";
+    return j.substr(p + 1, e - p - 1);
+}
+static std::string urlEnc(const std::string& s) {
+    std::string o;
+    char b[4];
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+        else { snprintf(b, sizeof(b), "%%%02X", c); o += b; }
+    }
+    return o;
+}
+
+// HTTPS POST to discord.com/api/oauth2/token
+static std::string discordTokenRequest(const std::string& body) {
+    std::string out;
+    HINTERNET s = WinHttpOpen(L"MicMix/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) s = WinHttpOpen(L"MicMix/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return out;
+    HINTERNET c = WinHttpConnect(s, L"discord.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"POST", L"/api/oauth2/token", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    if (r) {
+        const wchar_t* hdr = L"Content-Type: application/x-www-form-urlencoded\r\n";
+        if (WinHttpSendRequest(r, hdr, (DWORD)-1L, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) &&
+            WinHttpReceiveResponse(r, nullptr)) {
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(r, &avail) && avail) {
+                std::string chunk(avail, '\0');
+                DWORD rd = 0;
+                if (!WinHttpReadData(r, &chunk[0], avail, &rd) || !rd) break;
+                out.append(chunk.data(), rd);
+            }
+        }
+        WinHttpCloseHandle(r);
+    }
+    if (c) WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    return out;
+}
+
+enum DiscordState : LONG {
+    DS_OFF = 0,          // feature disabled or no music
+    DS_NO_CREDS = 1,     // client id / secret missing
+    DS_NO_DISCORD = 2,   // Discord not running
+    DS_AUTHORIZE = 3,    // waiting for "Authorize" in Discord
+    DS_OPEN = 4,         // mic forced open while music plays
+    DS_ERROR = 5         // RPC refused (see log)
+};
+
+class DiscordLink {
+public:
+    std::atomic<LONG> state{DS_OFF};
+    std::string lastError;
+
+    // called ~10x per second from its own thread
+    void update(bool want) {
+        if (!want) { if (pipe_ != INVALID_HANDLE_VALUE) disconnect(); state = DS_OFF; return; }
+        if (pipe_ != INVALID_HANDLE_VALUE) {
+            // still connected? any close / error frame ends the session
+            DWORD avail = 0;
+            if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) { disconnect(); }
+            else if (avail >= 8) { int op; std::string j; if (!readFrame(op, j, 100) || op == 2) disconnect(); }
+            if (pipe_ != INVALID_HANDLE_VALUE) return;
+        }
+        DWORD now = GetTickCount();
+        if (now - lastTry_ < 4000) return;
+        lastTry_ = now;
+        connectAndOpen();
+    }
+    ~DiscordLink() { disconnect(); }
+
+private:
+    HANDLE pipe_ = INVALID_HANDLE_VALUE;
+    DWORD lastTry_ = 0;
+    int nonce_ = 0;
+
+    void disconnect() {
+        if (pipe_ != INVALID_HANDLE_VALUE) {
+            writeFrame(2, "{}");
+            CloseHandle(pipe_);
+            pipe_ = INVALID_HANDLE_VALUE;
+        }
+    }
+    bool writeFrame(int op, const std::string& json) {
+        std::string f(8 + json.size(), '\0');
+        int32_t o = op, l = (int32_t)json.size();
+        memcpy(&f[0], &o, 4);
+        memcpy(&f[4], &l, 4);
+        memcpy(&f[8], json.data(), json.size());
+        DWORD w = 0;
+        return WriteFile(pipe_, f.data(), (DWORD)f.size(), &w, nullptr) && w == f.size();
+    }
+    bool readExact(char* p, DWORD n, DWORD timeoutMs) {
+        DWORD t0 = GetTickCount();
+        while (n) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) return false;
+            if (!avail) { if (GetTickCount() - t0 > timeoutMs) return false; Sleep(10); continue; }
+            DWORD rd = 0;
+            if (!ReadFile(pipe_, p, std::min(n, avail), &rd, nullptr) || !rd) return false;
+            p += rd; n -= rd;
+        }
+        return true;
+    }
+    bool readFrame(int& op, std::string& json, DWORD timeoutMs) {
+        char h[8];
+        if (!readExact(h, 8, timeoutMs)) return false;
+        int32_t o, l;
+        memcpy(&o, h, 4); memcpy(&l, h + 4, 4);
+        if (l < 0 || l > (1 << 20)) return false;
+        json.assign(l, '\0');
+        if (l && !readExact(&json[0], l, 2000)) return false;
+        op = o;
+        return true;
+    }
+    // sends a command and waits for the reply carrying the same nonce
+    bool command(const std::string& cmd, const std::string& args, std::string& reply, DWORD timeoutMs) {
+        std::string n = std::to_string(++nonce_);
+        if (!writeFrame(1, "{\"cmd\":\"" + cmd + "\",\"args\":" + args + ",\"nonce\":\"" + n + "\"}")) return false;
+        DWORD t0 = GetTickCount();
+        while (GetTickCount() - t0 < timeoutMs) {
+            int op; std::string j;
+            if (!readFrame(op, j, timeoutMs)) return false;
+            if (op == 2) { lastError = j; return false; }
+            if (jsonStr(j, "nonce") == n) { reply = j; return j.find("\"evt\":\"ERROR\"") == std::string::npos; }
+        }
+        return false;
+    }
+    bool exchangeToken(const std::string& body) {
+        std::string r = discordTokenRequest(body);
+        std::string at = jsonStr(r, "access_token");
+        if (at.empty()) { lastError = "token: " + r.substr(0, 200); return false; }
+        regSet(L"DiscordAccessToken", widen(at));
+        std::string rt = jsonStr(r, "refresh_token");
+        if (!rt.empty()) regSet(L"DiscordRefreshToken", widen(rt));
+        return true;
+    }
+    void connectAndOpen() {
+        std::string id = trimS(narrow(regGet(L"DiscordClientId")));
+        std::string secret = trimS(narrow(regGet(L"DiscordClientSecret")));
+        if (id.empty() || secret.empty()) { state = DS_NO_CREDS; return; }
+        for (int i = 0; i < 10 && pipe_ == INVALID_HANDLE_VALUE; i++) {
+            std::wstring name = L"\\\\.\\pipe\\discord-ipc-" + std::to_wstring(i);
+            pipe_ = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        }
+        if (pipe_ == INVALID_HANDLE_VALUE) { state = DS_NO_DISCORD; return; }
+        int op; std::string j;
+        if (!writeFrame(0, "{\"v\":1,\"client_id\":\"" + id + "\"}") || !readFrame(op, j, 3000) || op != 1) {
+            lastError = "handshake: " + j.substr(0, 200);
+            disconnect(); state = DS_ERROR; return;
+        }
+        std::string reply;
+        bool authed = false;
+        std::string at = narrow(regGet(L"DiscordAccessToken"));
+        if (!at.empty()) authed = command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000);
+        if (!authed) {
+            std::string rt = narrow(regGet(L"DiscordRefreshToken"));
+            if (!rt.empty() && exchangeToken("client_id=" + urlEnc(id) + "&client_secret=" + urlEnc(secret) +
+                                             "&grant_type=refresh_token&refresh_token=" + urlEnc(rt))) {
+                at = narrow(regGet(L"DiscordAccessToken"));
+                authed = command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000);
+            }
+        }
+        if (!authed) {
+            state = DS_AUTHORIZE; // Discord shows an "Authorize MicMix?" window
+            if (!command("AUTHORIZE", "{\"client_id\":\"" + id + "\",\"scopes\":[\"rpc\",\"rpc.voice.write\"]}", reply, 120000)) {
+                lastError = "authorize: " + reply.substr(0, 200);
+                disconnect(); state = DS_ERROR; return;
+            }
+            std::string code = jsonStr(reply, "code");
+            if (code.empty() || !exchangeToken("client_id=" + urlEnc(id) + "&client_secret=" + urlEnc(secret) +
+                                                "&grant_type=authorization_code&code=" + urlEnc(code) +
+                                                "&redirect_uri=" + urlEnc("http://localhost"))) {
+                disconnect(); state = DS_ERROR; return;
+            }
+            at = narrow(regGet(L"DiscordAccessToken"));
+            if (!command("AUTHENTICATE", "{\"access_token\":\"" + at + "\"}", reply, 5000)) {
+                lastError = "authenticate: " + reply.substr(0, 200);
+                disconnect(); state = DS_ERROR; return;
+            }
+        }
+        // the only change: manual voice-activity threshold at -100 dB = mic fully open
+        if (!command("SET_VOICE_SETTINGS",
+                     "{\"mode\":{\"type\":\"VOICE_ACTIVITY\",\"auto_threshold\":false,\"threshold\":-100}}", reply, 5000)) {
+            lastError = "set_voice_settings: " + reply.substr(0, 200);
+            disconnect(); state = DS_ERROR; return;
+        }
+        lastError.clear();
+        state = DS_OPEN;
+    }
+};
+
 // Windows 11 ignores timeBeginPeriod for processes without a visible window and may
 // put them in "EcoQoS". Opt out of both, and use a high-resolution waitable timer.
 static void optOutOfThrottling() {
@@ -968,6 +1207,23 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
     hs.sh = buf.sh;
     std::thread audio(audioThread, &hs);
 
+    // Discord auto open-mic: follows "music is playing" with a 4 s release
+    std::atomic<bool> discWant{false}, discQuit{false};
+    MMShared* shp = buf.sh;
+    std::thread discord([&] {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DiscordLink link;
+        while (!discQuit) {
+            link.update(discWant);
+            shp->dState = link.state;
+            Sleep(100);
+        }
+        link.update(false);
+        shp->dState = DS_OFF;
+        CoUninitialize();
+    });
+    ULONGLONG lastMusic = 0;
+
     FILETIME iniTime = {};
     DWORD lastIni = 0, lastScan = 0, lastLog = GetTickCount();
     LONG prevLoops = 0, prevPk = 0, prevCalls = 0, prevEn = 0;
@@ -983,12 +1239,12 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             LONG loops = d->hLoops, pk = d->hPackets, calls = d->pCalls, en = d->pEnabledCalls;
             snprintf(line, sizeof(line),
                 "%02d:%02d:%02d on=%ld vol=%.0f%% | helper loops/s=%ld maxgap=%.1fms src=%ld pkts/s=%ld fill=%.1fms min=%.1fms underruns=%ld catchups=%ld | "
-                "mic calls/s=%ld active/s=%ld block=%ld sr=%.0f avail=%.1fms min=%.1fms ratio=%.6f underruns=%ld resyncs=%ld | %s\r\n",
+                "mic calls/s=%ld active/s=%ld block=%ld sr=%.0f avail=%.1fms min=%.1fms ratio=%.6f underruns=%ld resyncs=%ld | discord=%ld | %s\r\n",
                 tm.wHour, tm.wMinute, tm.wSecond, (long)d->enabled, d->volume * 100.f,
                 (long)(loops - prevLoops), d->hMaxGapUs / 1000.0, (long)d->hSrcCount, (long)(pk - prevPk), d->hFillMs, d->hFillMinMs,
                 (long)d->hUnderruns, (long)d->hCatchups,
                 (long)(calls - prevCalls), (long)(en - prevEn), (long)d->pBlock, d->pSr, d->pAvailMs,
-                d->pAvailMinMs > 1e8f ? -1.f : d->pAvailMinMs, d->pRatio, (long)d->pUnderruns, (long)d->pResyncs,
+                d->pAvailMinMs > 1e8f ? -1.f : d->pAvailMinMs, d->pRatio, (long)d->pUnderruns, (long)d->pResyncs, (long)d->dState,
                 (const char*)d->capturing);
             prevLoops = loops; prevPk = pk; prevCalls = calls; prevEn = en;
             d->hMaxGapUs = 0;
@@ -1005,6 +1261,12 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             }
         }
 
+        {
+            ULONGLONG t = GetTickCount64();
+            bool feature = regGet(L"DiscordAuto") != L"0";
+            if (st.enabled && buf.sh->peak > 0.003f) lastMusic = t;          // music above -50 dBFS
+            discWant = feature && st.enabled && lastMusic && t - lastMusic < 4000;
+        }
         if (now - lastIni >= 200) {
             lastIni = now;
             if (!g_recBusy && GetFileAttributesW(kRecReq) != INVALID_FILE_ATTRIBUTES) {
@@ -1076,6 +1338,8 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
         }
     }
 
+    discQuit = true;
+    discord.join();
     hs.quit = true;
     audio.join();
     { std::lock_guard<std::mutex> g(hs.lock); hs.srcs.clear(); }
@@ -1118,8 +1382,8 @@ static void ensureHelper() {
 }
 
 // =============================================================== panel (inside the Equalizer APO Editor)
-enum { IDC_APPS = 1001, IDC_WHITE, IDC_BLACK, IDC_REFRESH, IDC_ADDW, IDC_ADDB, IDC_REMW, IDC_REMB };
-static const int PANEL_W = 480, PANEL_H = 476;
+enum { IDC_APPS = 1001, IDC_WHITE, IDC_BLACK, IDC_REFRESH, IDC_ADDW, IDC_ADDB, IDC_REMW, IDC_REMB, IDC_DID, IDC_DSECRET };
+static const int PANEL_W = 480, PANEL_H = 590;
 
 struct Panel {
     HWND wnd = nullptr;
@@ -1134,6 +1398,8 @@ struct Panel {
     float peak = 0.f;
     bool capOk = false, micOk = false;
     std::wstring capText;
+    LONG discState = -1;
+    bool discAuto = true;
 
     // layout
     const RECT rTitle = {16, 10, 464, 36};
@@ -1145,7 +1411,12 @@ struct Panel {
     const RECT rMeter = {100, 137, 464, 145};
     const RECT rSeg = {16, 162, 464, 194};
     const RECT rHint = {16, 196, 464, 214};
-    const RECT rStatus = {16, 446, 464, 468};
+    const RECT rDiscRow = {16, 448, 464, 474};
+    const RECT rDiscSwitch = {420, 451, 464, 471};
+    const RECT rDidLbl = {16, 478, 236, 494}, rDsecLbl = {244, 478, 464, 494};
+    const RECT rDidBox = {16, 496, 236, 522}, rDsecBox = {244, 496, 464, 522};
+    const RECT rStatus = {16, 534, 464, 556};
+    const RECT rDiscStatus = {16, 558, 464, 580};
     static const int colW = 144, x1 = 16, x2 = 168, x3 = 320, yLbl = 222, yList = 244, hList = 128;
 
     HWND item(int id) { return GetDlgItem(wnd, id); }
@@ -1193,6 +1464,15 @@ struct Panel {
         mkButton(L"Remove", x2, yb, colW, 28, IDC_REMW);
         mkButton(L"Remove", x3, yb, colW, 28, IDC_REMB);
         mkButton(L"\uE72C", x1 + colW - 24, yLbl - 2, 24, 22, IDC_REFRESH);
+        auto mkEdit = [&](const RECT& r, int id, bool pw, const std::wstring& v) {
+            HWND e = CreateWindowExW(0, L"EDIT", v.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | (pw ? ES_PASSWORD : 0),
+                                     r.left + 8, r.top + 5, r.right - r.left - 16, r.bottom - r.top - 10, wnd,
+                                     (HMENU)(INT_PTR)id, g_inst, nullptr);
+            SendMessageW(e, WM_SETFONT, (WPARAM)hfont, TRUE);
+        };
+        mkEdit(rDidBox, IDC_DID, false, regGet(L"DiscordClientId"));
+        mkEdit(rDsecBox, IDC_DSECRET, true, regGet(L"DiscordClientSecret"));
+        discAuto = regGet(L"DiscordAuto") != L"0";
     }
     void destroyRes() {
         delete fTitle; delete fBig; delete fNorm; delete fSmall;
@@ -1284,6 +1564,8 @@ struct Panel {
             InflateRect(&r, 2, 4);
             InvalidateRect(wnd, &r, FALSE);
         }
+        LONG dsNow = buf.sh ? buf.sh->dState : 0;
+        if (dsNow != discState) { discState = dsNow; InvalidateRect(wnd, &rDiscStatus, FALSE); }
         if (cap != capText || mic != micOk || capNow != capOk) {
             capText = cap; micOk = mic; capOk = capNow;
             InvalidateRect(wnd, &rStatus, FALSE);
@@ -1362,6 +1644,16 @@ struct Panel {
                 ui::fillRound(g, c, 8, ui::CARD);
             }
 
+            // Discord auto open-mic
+            ui::text(g, L"Discord: open the mic automatically while music plays", rDiscRow, fNorm, ui::TEXT);
+            ui::fillRound(g, rDiscSwitch, 10, discAuto ? ui::ON : ui::CARD2);
+            ui::fillCircle(g, discAuto ? rDiscSwitch.right - 10.f : rDiscSwitch.left + 10.f,
+                           (rDiscSwitch.top + rDiscSwitch.bottom) / 2.f, 7.f, RGB(255, 255, 255));
+            ui::text(g, L"Discord app Client ID", rDidLbl, fSmall, ui::SUB);
+            ui::text(g, L"Client Secret", rDsecLbl, fSmall, ui::SUB);
+            ui::fillRound(g, rDidBox, 6, ui::CARD);
+            ui::fillRound(g, rDsecBox, 6, ui::CARD);
+
             // status line
             float cy = (rStatus.top + rStatus.bottom) / 2.f;
             ui::fillCircle(g, rStatus.left + 5.f, cy, 4.f, capOk ? ui::ON : ui::WARN);
@@ -1370,6 +1662,20 @@ struct Panel {
             ui::fillCircle(g, rStatus.left + 300.f, cy, 4.f, micOk ? ui::ON : ui::CARD2);
             RECT s2 = {rStatus.left + 309, rStatus.top, rStatus.right, rStatus.bottom};
             ui::text(g, micOk ? L"Mic in use" : L"Mic not in use", s2, fSmall, micOk ? ui::TEXT : ui::SUB);
+            const wchar_t* ds = L"Discord: idle (opens when music plays)";
+            COLORREF dc = ui::CARD2;
+            switch (discState) {
+            case 1: ds = L"Discord: enter your app Client ID and Secret"; dc = ui::WARN; break;
+            case 2: ds = L"Discord: not running"; dc = ui::WARN; break;
+            case 3: ds = L"Discord: click \"Authorize\" in the Discord window"; dc = ui::WARN; break;
+            case 4: ds = L"Discord: mic open (music playing)"; dc = ui::ON; break;
+            case 5: ds = L"Discord: connection refused (see diag.log)"; dc = ui::WARN; break;
+            }
+            if (!discAuto) { ds = L"Discord: automatic open-mic is off"; dc = ui::CARD2; }
+            float dy = (rDiscStatus.top + rDiscStatus.bottom) / 2.f;
+            ui::fillCircle(g, rDiscStatus.left + 5.f, dy, 4.f, dc);
+            RECT s3 = {rDiscStatus.left + 14, rDiscStatus.top, rDiscStatus.right, rDiscStatus.bottom};
+            ui::text(g, ds, s3, fSmall, ui::TEXT);
         }
         BitBlt(hdc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
@@ -1430,11 +1736,16 @@ struct Panel {
         else if (hit(sl, p)) { dragging = true; SetCapture(wnd); setVolFromX(p.x); }
         else if (hit(segHalf(true), p)) { if (!st.whitelistMode) { st.whitelistMode = true; apply(); } }
         else if (hit(segHalf(false), p)) { if (st.whitelistMode) { st.whitelistMode = false; apply(); } }
+        else if (hit(rDiscRow, p)) {
+            discAuto = !discAuto;
+            regSet(L"DiscordAuto", discAuto ? L"1" : L"0");
+            InvalidateRect(wnd, nullptr, FALSE);
+        }
     }
     bool clickable(POINT p) {
         RECT sl = rSlider;
         InflateRect(&sl, 6, 6);
-        return hit(rToggle, p) || hit(sl, p) || hit(rSeg, p);
+        return hit(rToggle, p) || hit(sl, p) || hit(rSeg, p) || hit(rDiscRow, p);
     }
     void command(int id) {
         switch (id) {
@@ -1473,7 +1784,23 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_COMMAND:
         if (p && HIWORD(wp) == BN_CLICKED) p->command(LOWORD(wp));
+        if (p && HIWORD(wp) == EN_CHANGE && (LOWORD(wp) == IDC_DID || LOWORD(wp) == IDC_DSECRET)) {
+            wchar_t b[512] = L"";
+            GetWindowTextW((HWND)lp, b, 512);
+            std::wstring v = b;
+            while (!v.empty() && iswspace(v.back())) v.pop_back();
+            while (!v.empty() && iswspace(v.front())) v.erase(v.begin());
+            if (LOWORD(wp) == IDC_DID) {
+                if (v != regGet(L"DiscordClientId")) { regSet(L"DiscordAccessToken", L""); regSet(L"DiscordRefreshToken", L""); }
+                regSet(L"DiscordClientId", v);
+            } else {
+                regSet(L"DiscordClientSecret", v);
+            }
+        }
         return 0;
+    case WM_CTLCOLOREDIT:
+        if (p) { SetBkColor((HDC)wp, ui::CARD); SetTextColor((HDC)wp, ui::TEXT); return (LRESULT)p->cardBrush; }
+        break;
     case WM_LBUTTONDOWN:
         if (p) p->mouseDown({(short)LOWORD(lp), (short)HIWORD(lp)});
         return 0;
