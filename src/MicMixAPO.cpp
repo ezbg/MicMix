@@ -721,6 +721,28 @@ static void killOtherHelpers() {
     }
 }
 
+
+// Windows 11 ignores timeBeginPeriod for processes without a visible window and may
+// put them in "EcoQoS". Opt out of both, and use a high-resolution waitable timer.
+static void optOutOfThrottling() {
+    struct PPTS { ULONG Version, ControlMask, StateMask; } st = {1, 0x1 | 0x4, 0}; // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, both off
+    typedef BOOL(WINAPI * SetPI)(HANDLE, int, LPVOID, DWORD);
+    auto fn = (SetPI)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation");
+    if (fn) fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof(st));
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+}
+static HANDLE makePreciseTimer() {
+    HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    if (!t) t = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    return t;
+}
+static void preciseSleep(HANDLE timer, double ms) {
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)(ms * 10000.0);
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 50);
+    else Sleep((DWORD)std::max(1.0, ms));
+}
+
 // Audio thread: pulls app audio, mixes it on a steady clock and hands it to the plugin.
 // Runs with MMCSS "Pro Audio" priority and never does anything slow (no scans, no COM activation).
 struct HelperShared {
@@ -741,6 +763,7 @@ static void audioThread(HelperShared* hs) {
         if (fn) avrt = fn(L"Pro Audio", &idx);
     }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    HANDLE timer = makePreciseTimer();
 
     MMShared* sh = hs->sh;
     std::vector<float> conv, mix;
@@ -822,8 +845,9 @@ static void audioThread(HelperShared* hs) {
         }
         InterlockedExchange64(&sh->helperTick, (LONG64)GetTickCount64());
         local.clear();
-        Sleep(2);
+        preciseSleep(timer, 2.0);
     }
+    if (timer) CloseHandle(timer);
     if (avrt && av) {
         typedef BOOL(WINAPI * AvRevertFn)(HANDLE);
         auto rv = (AvRevertFn)GetProcAddress(av, "AvRevertMmThreadCharacteristics");
@@ -834,6 +858,7 @@ static void audioThread(HelperShared* hs) {
 
 extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPSTR, int) {
     killOtherHelpers();
+    optOutOfThrottling();
     HANDLE mx = CreateMutexW(nullptr, TRUE, helperMutexName().c_str());
     if (GetLastError() == ERROR_ALREADY_EXISTS) { if (mx) CloseHandle(mx); return; }
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
