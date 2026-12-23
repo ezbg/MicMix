@@ -62,8 +62,9 @@ struct Slot { std::atomic<int> used{0}; std::atomic<float> gainDb{0.f}, speechDb
               std::atomic<long> blocks{0}, speechFrames{0}; long prevBlocks = 0, prevSpeech = 0; };
 static Slot g_slot[8];
 static std::atomic<float> g_lastGain{0.f};
-static std::atomic<int> g_users{0};
+static int g_users = 0; // protected by g_threadLock
 static HANDLE g_thread = nullptr, g_quit = nullptr;
+static SRWLOCK g_threadLock = SRWLOCK_INIT; // start / stop of the status thread (never taken in the audio thread)
 static const wchar_t* kDir = L"C:\\ProgramData\\MicMix"; // already writable by the audio engine
 static const wchar_t* kState = L"C:\\ProgramData\\MicMix\\voiceagc_state.txt";
 static const wchar_t* kLog = L"C:\\ProgramData\\MicMix\\voiceagc.log";
@@ -74,7 +75,7 @@ static float readSavedGain() {
     float g = 0.f;
     if (fscanf(f, "%f", &g) != 1) g = 0.f;
     fclose(f);
-    return (g > -10.f && g < 30.f) ? g : 0.f;
+    return (g >= -10.f && g <= 30.f) ? g : 0.f; // the limits are valid gains (a quiet mic sits at +30)
 }
 static DWORD WINAPI statusThread(LPVOID) {
     CreateDirectoryW(kDir, nullptr);
@@ -118,6 +119,7 @@ struct Plugin {
     double acc = 0.0; int cnt = 0, frame = 480, ramp = 0;
     float gDb = 0.f, gLin = 1.f, gStep = 0.f, noiseDb = -70.f, speechDb = -30.f, lim = 1.f, limRel = 0.f;
     float outAcc = -100.f; long speechFrames = 0; int slot = -1;
+    float roomDb = -100.f; int still = 0, misses = 0; bool zero = false, heard = false; // see trackNoise
     HWND panel = nullptr;
 
     void setup() {
@@ -125,13 +127,33 @@ struct Plugin {
         limRel = (float)(1.0 - std::exp(-1.0 / (0.08 * sr)));
         acc = 0.0; cnt = 0; ramp = 0;
     }
+    // Noise floor: fast down, 1 dB/s up. Digital silence is either a gate between words (no noise is heard, the
+    // floor goes to -100 dB and nothing limits the gain) or a mute, after which the room noise comes back: the floor
+    // then starts again from roomDb, else that noise passed for speech and was boosted by up to +30 dB.
+    void trackNoise(float lv) {
+        if (lv > -100.f) {
+            if (zero) { zero = false; noiseDb = std::max(noiseDb, roomDb); }
+            if (lv < noiseDb) noiseDb += (lv - noiseDb) * 0.5f; else noiseDb += 0.01f;
+            still = std::fabs(lv - noiseDb) < 6.f ? still + 1 : 0;
+            if (still >= 40) { roomDb = noiseDb; heard = true; } // 400 ms at the floor: this really is room noise
+        } else {
+            if (!zero) {
+                zero = true; still = 0;
+                misses = heard ? 0 : misses + 1; heard = false;
+                if (misses >= 2) roomDb = -100.f; // room noise no longer heard between silences: it is a gate
+            }
+            noiseDb = std::max(-100.f, noiseDb + (lv - noiseDb) * 0.5f);
+        }
+    }
     inline float run(float x) {
+        // NaN, Inf or an absurd value from a faulty driver: one Inf made speechDb infinite (gain stuck at -10 dB
+        // until the stream restarts) and gave NaN at the output.
+        if (!(std::fabs(x) < 1e6f)) x = 0.f;
         acc += (double)x * x;
         if (++cnt >= frame) {
             float lv = (float)(10.0 * std::log10(acc / cnt + 1e-12));
             acc = 0.0; cnt = 0;
-            if (lv < noiseDb) noiseDb += (lv - noiseDb) * 0.5f; else noiseDb += 0.01f;  // floor: fast down, 1 dB/s up
-            noiseDb = std::max(-100.f, noiseDb);
+            trackNoise(lv);
             bool speech = lv > noiseDb + 10.f && lv > -60.f;
             if (speech) {
                 speechDb += (lv - speechDb) * (lv > speechDb ? 0.05f : 0.02f);
@@ -225,23 +247,43 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 static HWND openPanel(HWND parent) {
-    static bool reg = false;
-    if (!reg) {
-        WNDCLASSW wc = {}; wc.lpfnWndProc = panelProc; wc.hInstance = g_inst; wc.lpszClassName = L"VoiceAGCPanel";
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        RegisterClassW(&wc); reg = true;
-    }
+    WNDCLASSW wc = {}; wc.lpfnWndProc = panelProc; wc.hInstance = g_inst; wc.lpszClassName = L"VoiceAGCPanel";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wc); // fails harmlessly while another panel is open
     return CreateWindowExW(0, L"VoiceAGCPanel", L"", WS_CHILD | WS_VISIBLE, 0, 0, PW, PH, parent, nullptr, g_inst, nullptr);
+}
+static void closePanel(HWND& h) {
+    if (!h) return;
+    DestroyWindow(h); h = nullptr;
+    // Windows keeps the class after the DLL is unloaded, with a panelProc that no longer exists
+    UnregisterClassW(L"VoiceAGCPanel", g_inst);
+}
+static void startStatusThread() {
+    AcquireSRWLockExclusive(&g_threadLock);
+    if (g_users++ == 0) {
+        g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (g_quit) g_thread = CreateThread(nullptr, 0, statusThread, nullptr, 0, nullptr);
+    }
+    ReleaseSRWLockExclusive(&g_threadLock);
+}
+static void stopStatusThread() {
+    AcquireSRWLockExclusive(&g_threadLock);
+    if (--g_users == 0) {
+        // no timeout: the host unloads the DLL right after, the thread must be gone by then
+        if (g_thread) { SetEvent(g_quit); WaitForSingleObject(g_thread, INFINITE); CloseHandle(g_thread); g_thread = nullptr; }
+        if (g_quit) { CloseHandle(g_quit); g_quit = nullptr; } // was leaked at each load of the DLL
+    }
+    ReleaseSRWLockExclusive(&g_threadLock);
 }
 
 static intptr_t dispatcher(AEffect* e, int32_t op, int32_t, intptr_t, void* ptr, float opt) {
     Plugin* p = (Plugin*)e->object;
     switch (op) {
     case effClose:
-        if (p->panel) { DestroyWindow(p->panel); p->panel = nullptr; }
+        closePanel(p->panel);
         if (p->slot >= 0) g_slot[p->slot].used = 0;
         delete p;
-        if (--g_users == 0 && g_thread) { SetEvent(g_quit); WaitForSingleObject(g_thread, 3000); CloseHandle(g_thread); g_thread = nullptr; }
+        if (g_inAudioEngine) stopStatusThread();
         return 1;
     case effSetSampleRate:
         if (opt > 0) { p->sr = opt; p->setup(); }
@@ -253,7 +295,7 @@ static intptr_t dispatcher(AEffect* e, int32_t op, int32_t, intptr_t, void* ptr,
         if (ptr && !p->panel) p->panel = openPanel((HWND)ptr);
         return p->panel ? 1 : 0;
     case effEditClose:
-        if (p->panel) { DestroyWindow(p->panel); p->panel = nullptr; }
+        closePanel(p->panel);
         return 1;
     case effGetEffectName:
     case effGetProductString:
@@ -294,12 +336,8 @@ extern "C" __declspec(dllexport) AEffect* VSTPluginMain(audioMasterCallback) {
         p->gDb = readSavedGain();
         p->gLin = std::pow(10.f, p->gDb / 20.f);
         for (int k = 0; k < 8; k++) { int z = 0; if (g_slot[k].used.compare_exchange_strong(z, 1)) { g_slot[k].blocks = 0; g_slot[k].prevBlocks = 0; g_slot[k].prevSpeech = 0; p->slot = k; break; } }
-        if (g_users++ == 0) {
-            if (!g_quit) g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            ResetEvent(g_quit);
-            g_thread = CreateThread(nullptr, 0, statusThread, nullptr, 0, nullptr);
-        }
-    } else g_users++;
+        startStatusThread();
+    }
     return &fx;
 }
 

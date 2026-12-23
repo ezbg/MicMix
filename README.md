@@ -46,7 +46,7 @@ MicMix APO is a small VST plugin for [Equalizer APO](https://sourceforge.net/pro
 ```
 
 - The **panel** runs inside the Equalizer APO Editor. It saves settings to `C:\ProgramData\MicMix\settings2.ini` and starts the helper.
-- The **helper** is the same DLL run through `rundll32` in your session. It captures the chosen apps with the Windows process loopback API (no virtual device), mixes them at 48 kHz and writes them to `C:\ProgramData\MicMix\micmix2.buf`. It also shows the tray icon and is added to `HKCU\...\Run` as `MicMixHelper`.
+- The **helper** is the same DLL run through `rundll32` in your session. It captures the chosen apps with the Windows process loopback API (no virtual device), mixes them at 48 kHz and writes them to `C:\ProgramData\MicMix\micmix3.buf`. It also shows the tray icon and is added to `HKCU\...\Run` as `MicMixHelper`.
 - The **plugin** instance that runs inside the Windows audio engine (`audiodg.exe`) reads that buffer and adds it to the mic signal, with about 40 ms of latency.
 
 ## Build
@@ -58,6 +58,8 @@ From Linux with MinGW-w64:
 ```
 
 The code is a single file (`src/MicMixAPO.cpp`) with a minimal VST2 interface written from scratch, so no SDK is needed.
+
+`sh tests/run.sh` compiles the audio code natively on Linux with AddressSanitizer and UndefinedBehaviorSanitizer, and runs it on synthetic signals (silence, full scale, NaN, odd block sizes, several sample rates).
 
 ## Uninstall
 
@@ -75,14 +77,14 @@ Discord's voice detection cuts instrumental music (it only lets speech through).
 3. Paste both into the MicMix panel and keep *Discord: open the mic automatically while music plays* on.
 4. The first time music plays, Discord asks you to authorize MicMix. Click **Authorize** once.
 
-While music plays, MicMix switches voice activity to a manual threshold of -100 dB through Discord's local RPC. Before opening the mic it saves your own voice-activity settings, and when the music stops for 4 s (or MicMix is OFF) it writes them back. If a session ends abruptly (crash, shutdown), the restore runs automatically next time. Credentials and tokens are stored in `HKCU\Software\MicMix`.
+While music plays, MicMix switches voice activity to a manual threshold of -100 dB through Discord's local RPC. Before opening the mic it saves your own voice-activity settings, and when the music stops for 4 s (or MicMix is OFF) it writes them back. If a session ends abruptly (crash, shutdown), the restore runs automatically next time. Credentials and tokens are stored in clear text in `HKCU\Software\MicMix`: any program running under your Windows account can read them.
 
 ## Best quality in Discord
 
 Discord is tuned for speech, so set it up for music:
 
 - Voice & Video > **Noise suppression: None**, **Echo cancellation: off**, **Automatic gain control: off**.
-- Input sensitivity: turn off automatic sensitivity and drag the slider fully left. MicMix's smart gate sends pure silence when you are not talking and no music plays, so Discord only transmits voice or music.
+- Input sensitivity: turn off automatic sensitivity and drag the slider fully left. MicMix never cuts or alters your voice: your mic is then open all the time, background noise included, unless you use the automatic open-mic above (open only while music plays).
 - Turn off **Advanced voice activity** if your Discord has it (it only lets speech through).
 - Server owners: raise the voice channel **bitrate** (96 kbps, or more with boosts).
 
