@@ -5,7 +5,7 @@
 // How it works:
 //  - Inside the Windows audio engine (audiodg.exe), the plugin mixes music into the mic.
 //  - A hidden helper (rundll32 + this same DLL) captures the apps with per-process loopback
-//    and hands the audio over through C:\ProgramData\MicMix\micmix2.buf (shared memory).
+//    and hands the audio over through C:\ProgramData\MicMix\micmix3.buf (shared memory).
 //  - The panel (in the Equalizer APO Editor) writes settings and starts the helper.
 
 #define WIN32_LEAN_AND_MEAN
@@ -59,6 +59,7 @@ typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
 namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
 #include <winhttp.h>
+#include <xmmintrin.h>
 
 static HINSTANCE g_inst = nullptr;
 static bool g_inAudioEngine = false; // true when loaded by audiodg.exe
@@ -163,8 +164,11 @@ private:
     HANDLE f_ = INVALID_HANDLE_VALUE, m_ = nullptr;
 };
 
-static bool alive(volatile LONG64* tick) {
-    LONG64 t = InterlockedCompareExchange64(tick, 0, 0);
+// Plain atomic load. InterlockedCompareExchange64(p, 0, 0) always writes, which crashed the host
+// (audio engine or Editor) when the buffer could only be opened read-only.
+static LONG64 load64(const volatile LONG64* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static bool alive(const volatile LONG64* tick) {
+    LONG64 t = load64(tick);
     return t && GetTickCount64() - (uint64_t)t < 1500;
 }
 
@@ -203,7 +207,7 @@ static std::wstring iniGet(const wchar_t* k, const wchar_t* def) {
 static Settings loadSettings() {
     Settings s;
     s.enabled = iniGet(L"enabled", L"0") == L"1";
-    s.volume = _wtoi(iniGet(L"level", L"100").c_str());
+    s.volume = std::max(0, std::min(200, _wtoi(iniGet(L"level", L"100").c_str()))); // same range as the slider
     s.whitelistMode = iniGet(L"mode", L"whitelist") != L"blacklist";
     s.white = splitList(iniGet(L"whitelist", L"brave.exe"));
     s.black = splitList(iniGet(L"blacklist", L"discord.exe"));
@@ -242,7 +246,7 @@ static DWORD findRootPid(const std::vector<ProcInfo>& ps, const std::wstring& ex
 }
 static bool processAlive(DWORD pid) {
     HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (!h) return false;
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED; // runs as administrator: alive, just not ours to open
     bool a = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
     CloseHandle(h);
     return a;
@@ -435,7 +439,8 @@ struct SincTable {
 template <class F> static inline float sincAt(F s, float t) {
     const SincTable& T = SincTable::get();
     float fp = t * SincTable::PHASES;
-    int p = (int)fp;
+    // a position just below the next sample rounds to t = 1.0f: p + 1 was then read past the end of the table
+    int p = std::min((int)fp, SincTable::PHASES - 1);
     float a = fp - p;
     const float* h0 = T.h[p];
     const float* h1 = T.h[p + 1];
@@ -503,7 +508,10 @@ private:
 class Elastic {
 public:
     void push(const float* st, size_t frames) {
+        size_t at = buf_.size();
         buf_.insert(buf_.end(), st, st + frames * 2);
+        // a single NaN / Inf from an app stayed in the loudness filter for good: no levelling until a restart
+        for (; at < buf_.size(); at++) if (!std::isfinite(buf_[at])) buf_[at] = 0.f;
         if (fill() > SR * 0.4) { dropFront((size_t)(fill() - kTarget)); catchups++; } // way too far behind: catch up once
     }
     double fill() const { return (double)(buf_.size() / 2) - pos_; }
@@ -553,6 +561,7 @@ private:
 
 // =============================================================== drawing helpers (GDI+, dark theme)
 static ULONG_PTR g_gdip = 0;
+static int g_panels = 0; // open panels, GDI+ is shut down with the last one (the host may then unload the DLL)
 static void gdipInit() {
     if (g_gdip) return;
     Gdiplus::GdiplusStartupInput in;
@@ -1146,7 +1155,10 @@ static void writeWavFloat(const wchar_t* path, const std::vector<float>& d, int 
     HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     uint32_t dataBytes = (uint32_t)(d.size() * sizeof(float));
+#pragma pack(push, 1) // without it the compiler adds 2 bytes before factSize and players reject the file
     struct { char riff[4]; uint32_t size; char wave[4]; char fmt[4]; uint32_t fmtSize; uint16_t tag, channels; uint32_t rate, bytesPerSec; uint16_t align, bits, cb; char fact[4]; uint32_t factSize, frames; char data[4]; uint32_t dataSize; } h;
+#pragma pack(pop)
+    static_assert(sizeof(h) == 58, "WAV header");
     memcpy(h.riff, "RIFF", 4); memcpy(h.wave, "WAVE", 4); memcpy(h.fmt, "fmt ", 4); memcpy(h.fact, "fact", 4); memcpy(h.data, "data", 4);
     h.fmtSize = 18; h.tag = 3; h.channels = (uint16_t)ch; h.rate = SR; h.bytesPerSec = SR * 4 * ch; h.align = (uint16_t)(4 * ch); h.bits = 32; h.cb = 0;
     h.factSize = 4; h.frames = (uint32_t)(d.size() / ch); h.dataSize = dataBytes;
@@ -1180,7 +1192,8 @@ static void recordSession() {
         hr = ac->Start();
         g_recMusic = true;
         const size_t want = SR * 20;
-        while (SUCCEEDED(hr) && mic.size() < want) {
+        const ULONGLONG t0 = GetTickCount64();
+        while (SUCCEEDED(hr) && mic.size() < want && GetTickCount64() - t0 < 30000) { // a silent driver may send nothing
             UINT32 pk = 0;
             while (SUCCEEDED(hr = cap->GetNextPacketSize(&pk)) && pk > 0) {
                 BYTE* d = nullptr; UINT32 fr = 0; DWORD fl = 0;
@@ -1228,6 +1241,7 @@ static void audioThread(HelperShared* hs) {
         if (fn) avrt = fn(L"Pro Audio", &idx);
     }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    _mm_setcsr(_mm_getcsr() | 0x8040); // flush denormals: fades and filters decay into them during silence
     HANDLE timer = makePreciseTimer();
 
     MMShared* sh = hs->sh;
@@ -1352,6 +1366,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
     buf.sh->volume = st.volume / 100.f;
     trayShow(st.enabled, NIM_ADD);
 
+    SincTable::get(); // built before the audio thread needs it
     HelperShared hs;
     hs.sh = buf.sh;
     std::thread audio(audioThread, &hs);
@@ -1482,8 +1497,8 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
 
             std::string names;
             for (auto& s : keep) {
-                char b[MAX_PATH];
-                WideCharToMultiByte(CP_UTF8, 0, s->exe.c_str(), -1, b, MAX_PATH, nullptr, nullptr);
+                char b[MAX_PATH * 3] = "";
+                WideCharToMultiByte(CP_UTF8, 0, s->exe.c_str(), -1, b, sizeof(b), nullptr, nullptr);
                 if (!names.empty()) names += ", ";
                 names += b;
             }
@@ -1990,19 +2005,15 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static Panel* openPanel(HWND parent) {
-    static bool registered = false;
-    if (!registered) {
-        INITCOMMONCONTROLSEX ic = {sizeof(ic), ICC_STANDARD_CLASSES};
-        InitCommonControlsEx(&ic);
-        WNDCLASSEXW wc = {};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = PanelProc;
-        wc.hInstance = g_inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"MicMixApoPanel2";
-        RegisterClassExW(&wc);
-        registered = true;
-    }
+    INITCOMMONCONTROLSEX ic = {sizeof(ic), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&ic);
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = PanelProc;
+    wc.hInstance = g_inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"MicMixApoPanel2";
+    RegisterClassExW(&wc); // fails harmlessly while another panel is open
     Panel* p = new Panel();
     p->st = loadSettings();
     WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -2010,6 +2021,7 @@ static Panel* openPanel(HWND parent) {
     p->wnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"MicMixApoPanel2", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
                              0, 0, PANEL_W, PANEL_H, parent, nullptr, g_inst, p);
     if (!p->wnd) { delete p; return nullptr; }
+    g_panels++;
     p->build();
     p->showLists();
     p->refreshApps();
@@ -2025,6 +2037,11 @@ static void closePanel(Panel*& p) {
     p->destroyRes();
     delete p;
     p = nullptr;
+    if (--g_panels == 0) {
+        // Windows keeps the class after the DLL is unloaded, with a PanelProc that no longer exists
+        UnregisterClassW(L"MicMixApoPanel2", g_inst);
+        if (g_gdip) { Gdiplus::GdiplusShutdown(g_gdip); g_gdip = 0; }
+    }
 }
 
 // =============================================================== VST2 plugin (minimal ABI)
@@ -2070,43 +2087,60 @@ struct Plugin {
     double readPos = 0.0, ratio = 1.0, availAvg = 0.0;
     float gain = 0.f, last = 0.f;
     bool synced = false, primed = false;
-    int64_t retry = 0;
     Panel* panel = nullptr;
-    // smart gate: open on voice or on music, closed = true digital silence
-    float voiceEnv = 0.f, musicEnv = 0.f, gate = 0.f, duck = 1.f;
-    int64_t hold = 0, duckHold = 0;
+    float voiceEnv = 0.f, duck = 1.f;
+    int64_t duckHold = 0;
+
+    // The buffer is opened by this thread, never by the audio thread (file access can block for milliseconds).
+    // It retries every second until the helper has created the file, then ends.
+    std::atomic<MMShared*> ready{nullptr};
+    HANDLE openQuit = nullptr, opener = nullptr;
+    static DWORD WINAPI openerThread(LPVOID arg) {
+        Plugin* p = (Plugin*)arg;
+        do {
+            if (p->buf.open(false, true)) { p->ready.store(p->buf.sh, std::memory_order_release); return 0; }
+        } while (WaitForSingleObject(p->openQuit, 1000) == WAIT_TIMEOUT);
+        return 0;
+    }
+    void startOpener() {
+        openQuit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (openQuit) opener = CreateThread(nullptr, 0, openerThread, this, 0, nullptr);
+    }
+    ~Plugin() {
+        if (opener) { SetEvent(openQuit); WaitForSingleObject(opener, INFINITE); CloseHandle(opener); }
+        if (openQuit) CloseHandle(openQuit);
+    }
 
     void process(float** in, float** out, int32_t n) {
-        if (in[0] != out[0]) memcpy(out[0], in[0], sizeof(float) * n);
-        if (!g_inAudioEngine) return; // the Editor's preview never mixes music
+        for (int32_t i = 0; i < n; i++) out[0][i] = std::isfinite(in[0][i]) ? in[0][i] : 0.f;
+        if (n <= 0 || !g_inAudioEngine) return; // the Editor's preview never mixes music
 
-        if (!buf.sh) {
-            retry -= n;
-            if (retry <= 0) {
-                retry = (int64_t)sr;
-                if (buf.open(false, true)) synced = false;
-            }
+        MMShared* sh = ready.load(std::memory_order_acquire);
+        // no helper yet, or a buffer being (re)initialised: leave the mic untouched. The capacity is checked
+        // because the file is writable by everyone: 0 or a larger value crashed the audio engine.
+        if (!sh || sh->magic != MM_MAGIC2 || sh->capFrames != CAP_FRAMES) return;
+
+        const bool stats = buf.writable; // opened read-only: writing would crash the audio engine
+        if (stats) {
+            InterlockedExchange64(&sh->readerTick, (LONG64)GetTickCount64());
+            InterlockedIncrement(&sh->pCalls);
         }
-        MMShared* sh = buf.sh;
-        if (sh && sh->magic != MM_MAGIC2) { buf.close(); sh = nullptr; }
-        if (!sh) return; // helper never started: leave the mic untouched
-
-        if (buf.writable) InterlockedExchange64(&sh->readerTick, (LONG64)GetTickCount64());
-        InterlockedIncrement(&sh->pCalls);
 
         const bool on = alive(&sh->helperTick) && sh->enabled;
-        const uint32_t cap = sh->capFrames;
-        const double src = sh->sampleRate ? (double)sh->sampleRate : 48000.0;
+        const uint32_t cap = CAP_FRAMES;
+        const double src = SR;
         const double target = src * 0.025;                     // 25 ms cushion
-        const LONG64 w = InterlockedCompareExchange64(&sh->writePos, 0, 0);
+        const LONG64 w = load64(&sh->writePos);
 
         if (on) {
             double avail = (double)w - readPos;
-            InterlockedIncrement(&sh->pEnabledCalls);
-            sh->pBlock = n;
-            sh->pSr = (float)sr;
+            if (stats) {
+                InterlockedIncrement(&sh->pEnabledCalls);
+                sh->pBlock = n;
+                sh->pSr = (float)sr;
+            }
             if (!synced || avail < 0 || avail > src * 0.4 || avail > cap / 2) {
-                if (synced) InterlockedIncrement(&sh->pResyncs);
+                if (synced && stats) InterlockedIncrement(&sh->pResyncs);
                 readPos = std::max(0.0, (double)w - target);
                 avail = (double)w - readPos;
                 availAvg = avail;
@@ -2120,24 +2154,22 @@ struct Plugin {
             double want = (src / sr) * (1.0 + std::max(-0.002, std::min(0.002, err * 0.0015)));
             ratio += (want - ratio) * std::min(1.0, blk / 1.0);
             if (!primed && avail >= target * 0.75) primed = true;
-            sh->pAvailMs = (float)(availAvg * 1000.0 / src);
-            float am = (float)(avail * 1000.0 / src);
-            if (am < sh->pAvailMinMs) sh->pAvailMinMs = am;
-            sh->pRatio = (float)ratio;
+            if (stats) {
+                sh->pAvailMs = (float)(availAvg * 1000.0 / src);
+                float am = (float)(avail * 1000.0 / src);
+                if (am < sh->pAvailMinMs) sh->pAvailMinMs = am;
+                sh->pRatio = (float)ratio;
+            }
         } else {
             synced = false;
         }
 
-        const float vol = sh->volume;
+        float vol = sh->volume;
+        if (!(vol >= 0.f && vol <= 2.f)) vol = 1.f; // also catches NaN
         const float* d = sh->data;
         const float gIn = (float)(1.0 - std::exp(-1.0 / (0.005 * sr)));   // music fade in 5 ms
         const float gOut = (float)std::exp(-1.0 / (0.002 * sr));          // music fade out 2 ms
         const float envRel = (float)std::exp(-1.0 / (0.03 * sr));         // level follower 30 ms
-        const float gAtk = (float)(1.0 - std::exp(-1.0 / (0.002 * sr)));  // gate opens in 2 ms
-        const float gRel = (float)(1.0 - std::exp(-1.0 / (0.06 * sr)));   // gate closes in 60 ms
-        const int64_t holdLen = (int64_t)(0.4 * sr);                      // stays open 400 ms after the last sound
-        const float voiceThr = 0.0018f;                                   // -55 dBFS
-        const float musicThr = 0.0003f;                                   // -70 dBFS
         const float duckThr = 0.008f;                                     // voice above -42 dBFS ducks the music
         const float duckDepth = 0.4f;                                     // -8 dB
         const int64_t duckHoldLen = (int64_t)(0.3 * sr);
@@ -2154,11 +2186,11 @@ struct Plugin {
                 if (ok) {
                     float t = (float)(readPos - (double)k);
                     float m = sincAt([&](int j) { size_t q = (size_t)((k + j) % cap) * 2; return 0.5f * (d[q] + d[q + 1]); }, t);
-                    last = m * vol;
+                    last = std::isfinite(m) ? m * vol : 0.f;
                     readPos += ratio;
                     gain += (1.f - gain) * gIn;
                 } else {
-                    if (primed) InterlockedIncrement(&sh->pUnderruns);
+                    if (primed && stats) InterlockedIncrement(&sh->pUnderruns);
                     primed = false;
                     gain *= gOut;
                 }
@@ -2167,6 +2199,7 @@ struct Plugin {
             }
             float voice = o[i];
             voiceEnv = std::max(std::fabs(voice), voiceEnv * envRel);
+            if (voiceEnv < 1e-9f) voiceEnv = 0.f; // a muted mic left it in denormals forever
             // ducking: music dips 8 dB while you talk, comes back smoothly (only the music is affected)
             if (voiceEnv > duckThr) duckHold = duckHoldLen;
             else if (duckHold > 0) duckHold--;
@@ -2246,6 +2279,10 @@ extern "C" __declspec(dllexport) AEffect* VSTPluginMain(audioMasterCallback) {
     fx.uniqueID = ('M' << 24) | ('M' << 16) | ('x' << 8) | '2';
     fx.version = 2000;
     fx.processReplacing = processReplacing;
+    if (g_inAudioEngine) {
+        SincTable::get(); // built here, not in the first audio block that carries music
+        p->startOpener();
+    }
     return &fx;
 }
 
