@@ -119,12 +119,31 @@ struct Plugin {
     double acc = 0.0; int cnt = 0, frame = 480, ramp = 0;
     float gDb = 0.f, gLin = 1.f, gStep = 0.f, noiseDb = -70.f, speechDb = -30.f, lim = 1.f, limRel = 0.f;
     float outAcc = -100.f; long speechFrames = 0; int slot = -1;
+    float roomDb = -100.f; int still = 0, misses = 0; bool zero = false, heard = false; // see trackNoise
     HWND panel = nullptr;
 
     void setup() {
         frame = std::max(1, (int)(sr * 0.01));
         limRel = (float)(1.0 - std::exp(-1.0 / (0.08 * sr)));
         acc = 0.0; cnt = 0; ramp = 0;
+    }
+    // Noise floor: fast down, 1 dB/s up. Digital silence is either a gate between words (no noise is heard, the
+    // floor goes to -100 dB and nothing limits the gain) or a mute, after which the room noise comes back: the floor
+    // then starts again from roomDb, else that noise passed for speech and was boosted by up to +30 dB.
+    void trackNoise(float lv) {
+        if (lv > -100.f) {
+            if (zero) { zero = false; noiseDb = std::max(noiseDb, roomDb); }
+            if (lv < noiseDb) noiseDb += (lv - noiseDb) * 0.5f; else noiseDb += 0.01f;
+            still = std::fabs(lv - noiseDb) < 6.f ? still + 1 : 0;
+            if (still >= 40) { roomDb = noiseDb; heard = true; } // 400 ms at the floor: this really is room noise
+        } else {
+            if (!zero) {
+                zero = true; still = 0;
+                misses = heard ? 0 : misses + 1; heard = false;
+                if (misses >= 2) roomDb = -100.f; // room noise no longer heard between silences: it is a gate
+            }
+            noiseDb = std::max(-100.f, noiseDb + (lv - noiseDb) * 0.5f);
+        }
     }
     inline float run(float x) {
         // NaN, Inf or an absurd value from a faulty driver: one Inf made speechDb infinite (gain stuck at -10 dB
@@ -134,9 +153,7 @@ struct Plugin {
         if (++cnt >= frame) {
             float lv = (float)(10.0 * std::log10(acc / cnt + 1e-12));
             acc = 0.0; cnt = 0;
-            // floor: fast down, 1 dB/s up. Digital silence (mute button, gate) says nothing about the room: following
-            // it down to -100 dB made plain noise pass for speech afterwards, boosted by up to +30 dB for 30 s or more.
-            if (lv > -100.f) { if (lv < noiseDb) noiseDb += (lv - noiseDb) * 0.5f; else noiseDb += 0.01f; }
+            trackNoise(lv);
             bool speech = lv > noiseDb + 10.f && lv > -60.f;
             if (speech) {
                 speechDb += (lv - speechDb) * (lv > speechDb ? 0.05f : 0.02f);
