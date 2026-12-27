@@ -48,6 +48,7 @@ typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
 #include <string>
 #include <vector>
 #include <set>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -94,7 +95,9 @@ struct MMShared {
     volatile LONG pCalls, pBlock, pUnderruns, pResyncs, pEnabledCalls;            // plugin (audio engine)
     volatile float pAvailMs, pAvailMinMs, pRatio, pSr;
     volatile LONG dState;                                                          // Discord auto open-mic state
-    uint8_t diagPad[256 - 18 * 4];
+    volatile float hAgeMs, hMarginMs, pMarginMs;                                   // capture age, adaptive reserves
+    volatile LONG hJumps, pJumps;                                                  // times a late buffer was skipped forward
+    uint8_t diagPad[256 - 23 * 4];
     float data[1];                                   // 512
 };
 #pragma pack(pop)
@@ -222,7 +225,7 @@ static void saveSettings(const Settings& s) {
 }
 
 // =============================================================== processes and audio sessions
-struct ProcInfo { DWORD pid, parent; std::wstring exe; };
+struct ProcInfo { DWORD pid, parent; std::wstring exe; uint64_t start = 0; };
 static std::vector<ProcInfo> snapshot() {
     std::vector<ProcInfo> v;
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -233,16 +236,82 @@ static std::vector<ProcInfo> snapshot() {
         do { v.push_back({e.th32ProcessID, e.th32ParentProcessID, lower(e.szExeFile)}); } while (Process32NextW(s, &e));
     }
     CloseHandle(s);
+    for (auto& p : v) { // start times tell a real parent from a recycled process id
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid);
+        FILETIME c, x, k, u;
+        if (h && GetProcessTimes(h, &c, &x, &k, &u)) p.start = ((uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime;
+        if (h) CloseHandle(h);
+    }
     return v;
 }
-static DWORD findRootPid(const std::vector<ProcInfo>& ps, const std::wstring& exe) {
-    for (auto& p : ps) {
-        if (p.exe != exe) continue;
-        bool parentSame = false;
-        for (auto& q : ps) if (q.pid == p.parent && q.exe == exe) { parentSame = true; break; }
-        if (!parentSame) return p.pid;
+// ---- which processes to capture (pure logic, tested in tests/test_dsp.cpp)
+// Windows captures a process with everything it launched. Capturing steam.exe as a whole also takes the game it started:
+// heard twice if the game is captured too, and heard at all if it is blacklisted. So an app is captured from its top
+// process only when nothing unwanted runs below it, else from the very process that plays sound.
+static bool isHelperExe(const std::wstring& e) { // never play sound, never a reason to split an app
+    return e == L"conhost.exe" || e == L"werfault.exe" || e.find(L"crashpad") != std::wstring::npos;
+}
+static bool isSystemExe(const std::wstring& e) { // svchost.exe plays "Listen to this device": your own mic, late
+    return e == L"audiodg.exe" || e == L"rundll32.exe" || e == L"svchost.exe";
+}
+static bool isDiscord(const std::wstring& e) { return e.rfind(L"discord", 0) == 0; }
+static bool wanted(const Settings& s, const std::wstring& e) {
+    if (isDiscord(e) || isSystemExe(e)) return false;
+    const auto& l = s.whitelistMode ? s.white : s.black;
+    return (std::find(l.begin(), l.end(), e) != l.end()) == s.whitelistMode;
+}
+class ProcTree {
+public:
+    ProcTree(const std::vector<ProcInfo>& ps, const Settings& s) : s_(s) {
+        for (auto& p : ps) by_[p.pid] = &p;
+        for (auto& p : ps)
+            if (!wanted(s, p.exe) && !isHelperExe(p.exe)) // marks every ancestor of an unwanted process
+                for (const ProcInfo* q = parent(&p); q && dirty_.insert(q->pid).second; q = parent(q)) {}
     }
-    return 0;
+    const ProcInfo* find(DWORD pid) const { auto i = by_.find(pid); return i == by_.end() ? nullptr : i->second; }
+    const ProcInfo* parent(const ProcInfo* p) const {
+        const ProcInfo* q = p->parent && p->parent != p->pid ? find(p->parent) : nullptr;
+        return q && q->start && p->start && q->start > p->start ? nullptr : q;
+    }
+    bool clean(DWORD pid) const { return !dirty_.count(pid); }
+    DWORD top(DWORD pid) const { // highest process of the same app that is safe to capture as a whole
+        const ProcInfo* p = find(pid);
+        size_t guard = by_.size();
+        for (const ProcInfo* q; guard-- && (q = parent(p)) && q->exe == p->exe && clean(q->pid); ) p = q;
+        return p->pid;
+    }
+    bool insideAny(DWORD pid, const std::set<DWORD>& set) const {
+        size_t guard = by_.size();
+        for (const ProcInfo* q = parent(find(pid)); q && guard--; q = parent(q)) if (set.count(q->pid)) return true;
+        return false;
+    }
+private:
+    const Settings& s_;
+    std::map<DWORD, const ProcInfo*> by_;
+    std::set<DWORD> dirty_;
+};
+// playing = processes with an audio session, current = what is being captured now
+static std::set<DWORD> captureTargets(const std::vector<ProcInfo>& ps, const Settings& s,
+                                      const std::set<DWORD>& playing, const std::set<DWORD>& current) {
+    ProcTree tree(ps, s);
+    std::set<DWORD> pick, out;
+    auto ok = [&](DWORD pid) { const ProcInfo* p = tree.find(pid); return p && wanted(s, p->exe); };
+    std::set<DWORD> forbidden; // a capture there would bring in the sound of a blacklisted app, or the voices of Discord
+    for (DWORD pid : playing)
+        if (tree.find(pid) && !ok(pid))
+            for (const ProcInfo* q = tree.parent(tree.find(pid)); q && forbidden.insert(q->pid).second; q = tree.parent(q)) {}
+    for (DWORD pid : playing) if (ok(pid) && !forbidden.count(pid)) pick.insert(tree.top(pid));
+    // an app that paused keeps its capture: when it plays again nothing is lost
+    for (DWORD pid : current) if (ok(pid) && tree.clean(pid)) pick.insert(tree.top(pid));
+    // whitelisted apps are captured before their first sound
+    if (s.whitelistMode)
+        for (auto& p : ps)
+            if (ok(p.pid) && tree.clean(p.pid) && !isHelperExe(p.exe)) {
+                const ProcInfo* q = tree.parent(&p);
+                if (!q || q->exe != p.exe) pick.insert(p.pid);
+            }
+    for (DWORD pid : pick) if (!tree.insideAny(pid, pick)) out.insert(pid);
+    return out;
 }
 static bool processAlive(DWORD pid) {
     HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -251,8 +320,8 @@ static bool processAlive(DWORD pid) {
     CloseHandle(h);
     return a;
 }
-// exe names of apps that have an audio session on any output device
-static std::vector<std::wstring> audioApps() {
+// processes that have an audio session on any output device
+static std::set<DWORD> audioPids() {
     std::set<DWORD> pids;
     IMMDeviceEnumerator* en = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -295,11 +364,69 @@ static std::vector<std::wstring> audioApps() {
         }
         en->Release();
     }
+    return pids;
+}
+static std::vector<std::wstring> audioApps() {
+    const std::set<DWORD> pids = audioPids();
     std::set<std::wstring> names;
     for (auto& p : snapshot())
-        if (pids.count(p.pid) && p.exe != L"audiodg.exe" && p.exe != L"rundll32.exe") names.insert(p.exe);
+        if (pids.count(p.pid) && !isSystemExe(p.exe)) names.insert(p.exe);
     return std::vector<std::wstring>(names.begin(), names.end());
 }
+
+// Wakes the helper the moment an app opens an audio session, instead of finding out at the next scan.
+static HANDLE g_wake = nullptr;
+class SessionWatch : public IAudioSessionNotification {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid != __uuidof(IUnknown) && riid != __uuidof(IAudioSessionNotification)) { *ppv = nullptr; return E_NOINTERFACE; }
+        *ppv = static_cast<IAudioSessionNotification*>(this);
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref_); }
+    STDMETHODIMP_(ULONG) Release() override { ULONG r = InterlockedDecrement(&ref_); if (!r) delete this; return r; }
+    STDMETHODIMP OnSessionCreated(IAudioSessionControl*) override { SetEvent(g_wake); return S_OK; }
+    // called at each scan: registers on the outputs that appeared, forgets the ones that left
+    void refresh() {
+        IMMDeviceEnumerator* en = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) return;
+        IMMDeviceCollection* col = nullptr;
+        std::set<std::wstring> seen;
+        if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col))) {
+            UINT n = 0;
+            col->GetCount(&n);
+            for (UINT i = 0; i < n; i++) {
+                IMMDevice* d = nullptr;
+                if (FAILED(col->Item(i, &d))) continue;
+                LPWSTR id = nullptr;
+                if (SUCCEEDED(d->GetId(&id)) && id) {
+                    seen.insert(id);
+                    if (!on_.count(id)) {
+                        IAudioSessionManager2* m = nullptr;
+                        if (SUCCEEDED(d->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&m))) {
+                            IAudioSessionEnumerator* se = nullptr; // Windows sends nothing until the list was read once
+                            if (SUCCEEDED(m->GetSessionEnumerator(&se))) { int c = 0; se->GetCount(&c); se->Release(); }
+                            if (SUCCEEDED(m->RegisterSessionNotification(this))) on_[id] = m; else m->Release();
+                        }
+                    }
+                    CoTaskMemFree(id);
+                }
+                d->Release();
+            }
+            col->Release();
+            for (auto i = on_.begin(); i != on_.end();)
+                if (seen.count(i->first)) ++i;
+                else { drop(i->second); i = on_.erase(i); }
+        }
+        en->Release();
+    }
+    void stop() { for (auto& x : on_) drop(x.second); on_.clear(); }
+private:
+    LONG ref_ = 1;
+    std::map<std::wstring, IAudioSessionManager2*> on_;
+    void drop(IAudioSessionManager2* m) { m->UnregisterSessionNotification(this); m->Release(); }
+};
 
 // =============================================================== per-process loopback capture
 class ActivateHandler : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
@@ -449,10 +576,6 @@ template <class F> static inline float sincAt(F s, float t) {
     return acc;
 }
 
-// 4-point Catmull-Rom interpolation (clean for ratios near 1.0)
-static inline float cubic(float p0, float p1, float p2, float p3, float t) {
-    return p1 + 0.5f * t * (p2 - p0 + t * (2.f * p0 - 5.f * p1 + 4.f * p2 - p3 + t * (3.f * (p1 - p2) + p3 - p0)));
-}
 // Smooth limiter: transparent below -1.4 dBFS, rounds peaks instead of hard clipping
 static inline float softClip(float x) {
     const float t = 0.85f;
@@ -502,60 +625,144 @@ private:
     double z1_[2][2] = {{0, 0}, {0, 0}}, z2_[2][2] = {{0, 0}, {0, 0}}, ms_ = 0;
 };
 
-// Elastic buffer between an app's audio clock and ours.
-// Cubic resampling + slow drift correction (max 0.2 %, about 3 cents: inaudible),
-// fade in/out on start and on dropouts so there are no clicks.
+// Keeps the smallest reserve that never runs dry. `spare` is what is left in the buffer after each read: its lowest
+// value over half a second is held at `margin`, whatever the size and the timing of the blocks on both sides.
+// The margin grows as soon as the PC gets less regular and shrinks again once a full minute proves it can.
+class Cushion {
+public:
+    // 4 ms covers the worst helper pause seen in 23 minutes of real log (6 ms, of which 2.5 are its normal rhythm)
+    static constexpr double kMin = SR * 0.004, kMax = SR * 0.020, kStep = SR * 0.001;
+    double margin = kMin, trim = 0.0;
+    double skip = 0.0;                                      // > 0: this many frames too late, jump instead of drifting
+    void after(double spare, double seconds) {
+        low_ = std::min(low_, spare);
+        minuteLow_ = std::min(minuteLow_, spare);
+        if (spare - margin > SR * 0.05) skip = spare - margin - SR * 0.01; // the PC froze: catch up now, not in minutes
+        if ((window_ += seconds) >= 0.5) {
+            if (low_ < kStep) margin = std::min(kMax, margin + kStep); // close call: more reserve before it is heard
+            const double late = low_ - margin;
+            if (late > SR * 0.010) { skip = late; trim = 0; }
+            else trim = std::max(-0.002, std::min(0.002, late / (SR * 1.5))); // 0.2 % is about 3 cents: inaudible
+            low_ = 1e9; window_ = 0;
+        }
+        if ((minute_ += seconds) >= 60) {
+            if (minuteLow_ > 2 * kStep) margin = std::max(kMin, margin - kStep);
+            minuteLow_ = 1e9; minute_ = 0;
+        }
+    }
+    void restart() { low_ = minuteLow_ = 1e9; window_ = minute_ = 0; trim = skip = 0; }
+    void ranDry() { margin = std::min(kMax, margin + 3 * kStep); }
+private:
+    double low_ = 1e9, minuteLow_ = 1e9, window_ = 0, minute_ = 0;
+};
+
+// Reads a stream that another clock is filling: sinc resampling, drift correction, no clicks on start, stop or
+// holes, and the delay never piles up (after a hole it restarts from the newest sound; if late, it crossfades forward).
+template <int CH>
+class Reader {
+public:
+    Cushion cushion;
+    double pos = 0.0;
+    float gain = 0.f, last[CH] = {};
+    long holes = 0, jumps = 0;
+    void reset() { primed_ = false; fade_ = 0; dryFor_ = 1; holeAt_ = 0; }
+    double oldest() const { return fade_ > 0 ? std::min(old_, pos) : pos; } // still needed from here (minus the filter)
+    void shift(double frames) { pos = std::max(0.0, pos - frames); old_ = std::max(0.0, old_ - frames); holeAt_ = std::max<int64_t>(0, holeAt_ - (int64_t)frames); } // buffer moved
+    // Frames [begin, end) are readable through at(frame, channel). Writes n frames through put(i, last, gain).
+    // base = input frames per output frame, burst = the most the writer adds at once.
+    template <class At, class Put>
+    void read(int64_t begin, int64_t end, size_t n, double base, double burst, At at, Put put) {
+        const double seconds = (double)n * base / SR;
+        if (cushion.skip > 0 && primed_) {
+            old_ = pos; fade_ = kFade; pos += cushion.skip; jumps++;
+            cushion.restart();
+        }
+        if (!primed_) {
+            dryFor_ += seconds;
+            // after a hole, never play again what was already heard: wait for new sound
+            const int64_t fresh = std::max(begin, holeAt_);
+            const double need = (double)n * base + SincTable::HALF + 1 + cushion.margin + burst;
+            if ((double)(end - fresh) >= need) {
+                // a short hole is jitter: keep more reserve. A long one (frozen PC, stopped app) could not be covered anyway
+                if (dryFor_ < 0.06) cushion.ranDry();
+                pos = (double)end - need;
+                primed_ = true;
+                holeAt_ = 0;
+                ratio_ = 1.0; fade_ = 0;
+                cushion.restart();
+            }
+        }
+        ratio_ += (1.0 + cushion.trim - ratio_) * std::min(1.0, seconds / 0.2);
+        const double step = base * ratio_;
+        const float in = (float)(1.0 - std::exp(-base / (0.005 * SR))), out = (float)std::exp(-base / (0.002 * SR));
+        for (size_t i = 0; i < n; i++) {
+            const int64_t k = (int64_t)pos;
+            if (primed_ && k >= begin && k + SincTable::HALF < end) {
+                sample(pos, begin, at, last);
+                if (fade_ > 0) {
+                    float prev[CH];
+                    sample(old_, begin, at, prev);
+                    const float a = (float)fade_-- / kFade;
+                    for (int c = 0; c < CH; c++) last[c] += (prev[c] - last[c]) * a;
+                    old_ += step;
+                }
+                pos += step;
+                gain += (1.f - gain) * in;
+            } else {
+                if (primed_) { holes++; dryFor_ = 0; holeAt_ = k; }
+                primed_ = false;
+                gain *= out;
+                if (gain < 1e-6f) gain = 0.f; // fully faded: exact zero, no denormals
+            }
+            put(i, last, gain);
+        }
+        if (primed_) cushion.after((double)end - pos - SincTable::HALF, seconds);
+    }
+private:
+    static const int kFade = SR / 200; // 5 ms
+    bool primed_ = false;
+    int64_t holeAt_ = 0;
+    double ratio_ = 1.0, old_ = 0.0, dryFor_ = 1.0;
+    int fade_ = 0;
+    template <class At>
+    static void sample(double p, int64_t begin, At& at, float* o) {
+        const int64_t k = (int64_t)p;
+        for (int c = 0; c < CH; c++) {
+            const float v = sincAt([&](int j) { return k + j < begin ? 0.f : at(k + j, c); }, (float)(p - (double)k));
+            o[c] = std::isfinite(v) ? v : 0.f;
+        }
+    }
+};
+
+// Buffer between an app's packets (10 ms each) and our steady clock.
 class Elastic {
 public:
+    Reader<2> r;
+    double minFill = 1e9;
     void push(const float* st, size_t frames) {
         size_t at = buf_.size();
         buf_.insert(buf_.end(), st, st + frames * 2);
         // a single NaN / Inf from an app stayed in the loudness filter for good: no levelling until a restart
         for (; at < buf_.size(); at++) if (!std::isfinite(buf_[at])) buf_[at] = 0.f;
-        if (fill() > SR * 0.4) { dropFront((size_t)(fill() - kTarget)); catchups++; } // way too far behind: catch up once
+        burst_ = std::max<double>(burst_, std::min<double>((double)frames, SR * 0.02));
+        const size_t have = buf_.size() / 2;
+        if (have > SR) dropFront(have - SR / 2); // nobody is reading
     }
-    double fill() const { return (double)(buf_.size() / 2) - pos_; }
-    long underruns = 0, catchups = 0;
-    double minFill = 1e9;
+    double fill() const { return std::max(0.0, (double)(buf_.size() / 2) - r.pos); }
     void pullAdd(float* out, size_t n) {
         minFill = std::min(minFill, fill());
-        // slow, smoothed control loop: follows clock drift, ignores packet jitter
-        fillAvg_ += (fill() - fillAvg_) * 0.004;
-        double err = (fillAvg_ - kTarget) / kTarget;
-        double want = 1.0 + std::max(-0.002, std::min(0.002, err * 0.0015));
-        ratio_ += (want - ratio_) * 0.004;
-        if (!primed_ && fill() >= kTarget) primed_ = true;
-        size_t frames = buf_.size() / 2;
-        for (size_t i = 0; i < n; i++) {
-            size_t k = (size_t)pos_;
-            bool ok = primed_ && k + SincTable::HALF < frames;
-            if (ok) {
-                float t = (float)(pos_ - (double)k);
-                for (int c = 0; c < 2; c++)
-                    last_[c] = sincAt([&](int j) { long q = (long)k + j; return q < 0 ? 0.f : buf_[(size_t)q * 2 + c]; }, t);
-                pos_ += ratio_;
-                gain_ += (1.f - gain_) * 0.004f;   // ~5 ms fade in
-            } else {
-                if (primed_) underruns++;
-                primed_ = false;                    // wait for a full cushion before resuming
-                gain_ *= 0.99f;                     // ~2 ms fade out on the last sample
-            }
-            out[i * 2] += last_[0] * gain_;
-            out[i * 2 + 1] += last_[1] * gain_;
-        }
-        size_t used = (size_t)pos_;
-        if (used > SincTable::HALF + 2) dropFront(used - SincTable::HALF - 1);
+        r.read(0, (int64_t)(buf_.size() / 2), n, 1.0, burst_, [&](int64_t k, int c) { return buf_[(size_t)k * 2 + c]; },
+               [&](size_t i, const float* s, float g) { out[i * 2] += s[0] * g; out[i * 2 + 1] += s[1] * g; });
+        const size_t used = (size_t)r.oldest();
+        if (used > SR / 20) dropFront(used - SincTable::HALF - 1);
     }
 private:
-    static constexpr double kTarget = SR * 0.02; // 20 ms cushion
     std::vector<float> buf_;
-    double pos_ = 0.0, ratio_ = 1.0, fillAvg_ = kTarget;
-    float gain_ = 0.f, last_[2] = {0.f, 0.f};
-    bool primed_ = false;
+    double burst_ = SR * 0.01;
     void dropFront(size_t frames) {
         frames = std::min(frames, buf_.size() / 2);
         buf_.erase(buf_.begin(), buf_.begin() + frames * 2);
-        pos_ = std::max(0.0, pos_ - (double)frames);
+        r.shift((double)frames);
     }
 };
 
@@ -656,6 +863,7 @@ enum { IDM_TOGGLE = 3001, IDM_PANEL, IDM_EXIT };
 
 static NOTIFYICONDATAW g_nid = {};
 static bool g_helperQuit = false;
+static bool g_reload = false; // settings changed from the tray: apply now, not at the next check
 static int g_trayState = -1;
 static UINT g_taskbarCreated = 0;
 
@@ -674,6 +882,7 @@ static void toggleEnabled() {
     Settings s = loadSettings();
     s.enabled = !s.enabled;
     saveSettings(s);
+    g_reload = true;
 }
 static LRESULT CALLBACK HelperWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_taskbarCreated && msg == g_taskbarCreated) { trayShow(g_trayState == 1, NIM_ADD); return 0; }
@@ -698,7 +907,8 @@ static LRESULT CALLBACK HelperWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_COMMAND) {
         switch (LOWORD(wp)) {
         case IDM_TOGGLE: toggleEnabled(); break;
-        case IDM_PANEL: ShellExecuteW(nullptr, L"open", L"C:\\Program Files\\EqualizerAPO\\Editor.exe", nullptr, nullptr, SW_SHOWNORMAL); break;
+        case IDM_PANEL: ShellExecuteW(nullptr, L"open", L"C:\\Program Files\\EqualizerAPO\\Editor.exe", nullptr,
+                                      L"C:\\Program Files\\EqualizerAPO", SW_SHOWNORMAL); break;
         case IDM_EXIT: g_helperQuit = true; break;
         }
         return 0;
@@ -923,37 +1133,72 @@ public:
     std::atomic<LONG> state{DS_OFF};
     std::string lastError;
 
-    // called ~10x per second from its own thread
-    void update(bool want) {
+    // called ~50x per second from its own thread. want = music is playing, ready = it may play any moment:
+    // the connection is then made in advance, so that opening the mic takes one message instead of a login
+    void update(bool want, bool ready) {
+        pump();
+        const ULONGLONG now = GetTickCount64();
         if (!want) {
-            if (pipe_ != INVALID_HANDLE_VALUE) { restore(); disconnect(); }
-            else if (regGet(L"DiscordRestorePending") == L"1" && GetTickCount() - lastTry_ > 5000) {
-                // a previous session ended without restoring (crash, shutdown): fix it now
-                lastTry_ = GetTickCount();
-                if (connectAuth(false)) { restore(); disconnect(); }
+            if (opened_) {
+                opened_ = false;
+                if (regGet(L"DiscordRestorePending") == L"1") {
+                    restore();
+                    disconnect(); // Discord keeps its voice settings locked while the app that changed them is connected
+                    nextWarm_ = GetTickCount64() + 200;
+                }
             }
             state = DS_OFF;
+            if (now < nextWarm_) return;
+            nextWarm_ = now + 1000;
+            const bool pending = regGet(L"DiscordRestorePending") == L"1"; // a crash or a shutdown: put the settings back
+            if (pipe_ == INVALID_HANDLE_VALUE) {
+                if ((!ready && !pending) || regGet(L"DiscordAccessToken").empty()) return;
+                if (!connectAuth(false)) nextWarm_ = GetTickCount64() + (state == DS_NO_DISCORD ? 5000 : 60000);
+                state = DS_OFF;
+            }
+            if (pipe_ != INVALID_HANDLE_VALUE && (pending || !ready)) {
+                if (pending) restore();
+                disconnect();
+                if (regGet(L"DiscordRestorePending") == L"1") nextWarm_ = GetTickCount64() + 5000; // refused: not in a loop
+            }
             return;
         }
-        if (pipe_ != INVALID_HANDLE_VALUE) {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) { closePipe(); }
-            else if (avail >= 8) { int op; std::string j; if (!readFrame(op, j, 100) || op == 2) closePipe(); }
-            if (pipe_ != INVALID_HANDLE_VALUE) return;
+        if (opened_ && pipe_ != INVALID_HANDLE_VALUE) return;
+        opened_ = false;
+        if (pipe_ == INVALID_HANDLE_VALUE) {
+            if (now < nextTry_) return;
+            if (!connectAuth(true)) { nextTry_ = GetTickCount64() + 4000; return; }
         }
-        DWORD now = GetTickCount();
-        if (now - lastTry_ < 4000) return;
-        lastTry_ = now;
-        if (!connectAuth(true)) return;
         openMic();
+        opened_ = pipe_ != INVALID_HANDLE_VALUE;
+        if (!opened_) nextTry_ = GetTickCount64() + 4000;
     }
-    void shutdown() { if (pipe_ != INVALID_HANDLE_VALUE) { restore(); disconnect(); } }
+    void shutdown() { if (pipe_ != INVALID_HANDLE_VALUE) { restore(); disconnect(); } opened_ = false; }
     ~DiscordLink() { shutdown(); }
 
 private:
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
-    DWORD lastTry_ = 0;
+    ULONGLONG nextTry_ = 0, nextWarm_ = 0;
+    bool opened_ = false;
     int nonce_ = 0;
+
+    // reads what Discord sends by itself, answers its pings, notices when it closes
+    void pump() {
+        for (int i = 0; i < 20 && pipe_ != INVALID_HANDLE_VALUE; i++) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &avail, nullptr)) { closePipe(); return; }
+            if (avail < 8) return;
+            int op; std::string j;
+            if (!readFrame(op, j, 100) || op == 2) { closePipe(); return; }
+            if (op == 3) writeFrame(4, j);
+        }
+    }
+    // manual sensitivity already lower than any music MicMix sends, and no processing that would remove it
+    static bool alreadyOpen(const std::string& data) {
+        const std::string mode = jsonObj(data, "mode"), thr = jsonScalar(mode, "threshold");
+        return jsonStr(mode, "type") == "VOICE_ACTIVITY" && jsonScalar(mode, "auto_threshold") == "false" && !thr.empty() &&
+               atof(thr.c_str()) <= -75 && jsonScalar(data, "echo_cancellation") == "false" && jsonScalar(data, "noise_suppression") == "false";
+    }
 
     void closePipe() { if (pipe_ != INVALID_HANDLE_VALUE) { CloseHandle(pipe_); pipe_ = INVALID_HANDLE_VALUE; } }
     void disconnect() { if (pipe_ != INVALID_HANDLE_VALUE) { writeFrame(2, "{}"); closePipe(); } }
@@ -997,6 +1242,7 @@ private:
             int op; std::string j;
             if (!readFrame(op, j, timeoutMs)) return false;
             if (op == 2) { lastError = j; return false; }
+            if (op == 3) { writeFrame(4, j); continue; }
             if (jsonStr(j, "nonce") == n) { reply = j; return j.find("\"evt\":\"ERROR\"") == std::string::npos; }
         }
         return false;
@@ -1053,22 +1299,22 @@ private:
         }
         return true;
     }
-    // Studio = no voice processing at all: music already goes through, so nothing to change
-    static bool isStudio(const std::string& data) {
-        return jsonScalar(data, "automatic_gain_control") == "false" && jsonScalar(data, "echo_cancellation") == "false" &&
-               jsonScalar(data, "noise_suppression") == "false";
-    }
     void openMic() {
         std::string reply;
         bool ok = command("GET_VOICE_SETTINGS", "{}", reply, 5000);
         std::string data = jsonObj(reply, "data");
         dlog(std::string("GET before open: ") + (ok ? "" : "FAILED ") + clip(stripDevices(ok ? data : reply), 900));
+        if (ok && regGet(L"DiscordRestorePending") != L"1" && alreadyOpen(data)) {
+            dlog("already open: nothing to change");
+            lastError.clear();
+            state = DS_OPEN;
+            return;
+        }
         if (regGet(L"DiscordRestorePending") != L"1") {
             std::string snap = (ok && !looksLikeOurs(jsonObj(data, "mode"))) ? snapshotOf(data) : "";
             regSet(L"DiscordSavedFull", widen(snap));
             dlog("saved: " + (snap.empty() ? std::string("(nothing valid, will restore automatic sensitivity)") : snap));
         }
-        studio_ = false;
         // open: manual threshold -100 dB. Voice isolation / noise suppression would still eat the
         // instrumentals, so they are switched off too (this makes Discord show "Custom").
         std::string args = "{\"echo_cancellation\":false,\"noise_suppression\":false,"
@@ -1116,7 +1362,6 @@ public:
         if (command("GET_VOICE_SETTINGS", "{}", r, 5000)) dlog("dump: " + clip(stripDevices(jsonObj(r, "data")), 1500));
         if (!was) disconnect();
     }
-    bool studio_ = false;
 };
 
 // Windows 11 ignores timeBeginPeriod for processes without a visible window and may
@@ -1273,7 +1518,8 @@ static void audioThread(HelperShared* hs) {
             HRESULT hr = S_OK;
             while (SUCCEEDED(hr = s.cap->GetNextPacketSize(&pk)) && pk > 0) {
                 BYTE* d = nullptr; UINT32 fr = 0; DWORD fl = 0;
-                hr = s.cap->GetBuffer(&d, &fr, &fl, nullptr, nullptr);
+                UINT64 qpc = 0;
+                hr = s.cap->GetBuffer(&d, &fr, &fl, nullptr, &qpc);
                 if (FAILED(hr)) break;
                 conv.assign((size_t)fr * 2, 0.f);
                 if (!(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
@@ -1283,6 +1529,12 @@ static void audioThread(HelperShared* hs) {
                 s.el.push(conv.data(), fr);
                 s.cap->ReleaseBuffer(fr);
                 InterlockedIncrement(&sh->hPackets);
+                if (qpc && !(fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
+                    LARGE_INTEGER c;
+                    QueryPerformanceCounter(&c);
+                    double age = ((double)c.QuadPart * 1e7 / (double)freq.QuadPart - (double)qpc) / 1e4; // since the first sample
+                    if (age > 0 && age < 500) sh->hAgeMs = sh->hAgeMs + ((float)age - sh->hAgeMs) * 0.05f;
+                }
             }
             if (FAILED(hr)) s.dead = true;
         }
@@ -1314,13 +1566,13 @@ static void audioThread(HelperShared* hs) {
             sh->peak = peakHold;
         }
         {
-            long u = 0, c = 0; double fmin = 1e9, fsum = 0; int cnt = 0;
+            long u = 0, c = 0; double fmin = 1e9, fsum = 0, marg = 0; int cnt = 0;
             for (auto& sp : local) if (!sp->dead) {
-                u += sp->el.underruns; c += sp->el.catchups;
+                u += sp->el.r.holes; c += sp->el.r.jumps; marg = std::max(marg, sp->el.r.cushion.margin);
                 fmin = std::min(fmin, sp->el.minFill); fsum += sp->el.fill(); cnt++;
             }
-            sh->hUnderruns = u; sh->hCatchups = c; sh->hSrcCount = cnt;
-            sh->hFillMs = cnt ? (float)(fsum / cnt * 1000.0 / SR) : 0.f;
+            sh->hUnderruns = u; sh->hCatchups = sh->hJumps = c; sh->hMarginMs = (float)(marg * 1000.0 / SR); sh->hSrcCount = cnt;
+            sh->hFillMs = cnt ? sh->hFillMs + ((float)(fsum / cnt * 1000.0 / SR) - sh->hFillMs) * 0.02f : 0.f;
             sh->hFillMinMs = cnt && fmin < 1e8 ? (float)(fmin * 1000.0 / SR) : 0.f;
             static ULONGLONG lastReset = 0;
             ULONGLONG nowMs = GetTickCount64();
@@ -1328,7 +1580,7 @@ static void audioThread(HelperShared* hs) {
         }
         InterlockedExchange64(&sh->helperTick, (LONG64)GetTickCount64());
         local.clear();
-        preciseSleep(timer, 2.0);
+        preciseSleep(timer, 1.0);
     }
     if (timer) CloseHandle(timer);
     if (avrt && av) {
@@ -1367,12 +1619,14 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
     trayShow(st.enabled, NIM_ADD);
 
     SincTable::get(); // built before the audio thread needs it
+    g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    SessionWatch* watch = new SessionWatch();
     HelperShared hs;
     hs.sh = buf.sh;
     std::thread audio(audioThread, &hs);
 
     // Discord auto open-mic: follows "music is playing" with a 4 s release
-    std::atomic<bool> discWant{false}, discQuit{false};
+    std::atomic<bool> discWant{false}, discReady{false}, discQuit{false};
     MMShared* shp = buf.sh;
     std::thread discord([&] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1390,15 +1644,16 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
                     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
                 } else forceOn = false;
             }
-            link.update(discWant || forceOn);
+            link.update(discWant || forceOn, discReady);
             shp->dState = link.state;
-            Sleep(100);
+            Sleep(20);
         }
         link.shutdown();
         shp->dState = DS_OFF;
         CoUninitialize();
     });
-    ULONGLONG lastMusic = 0;
+    ULONGLONG lastMusic = 0, lastReg = 0;
+    bool feature = false;
 
     FILETIME iniTime = {};
     DWORD lastIni = 0, lastScan = 0, lastLog = GetTickCount();
@@ -1411,16 +1666,16 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             lastLog = now;
             MMShared* d = buf.sh;
             SYSTEMTIME tm; GetLocalTime(&tm);
-            char line[512];
+            char line[768];
             LONG loops = d->hLoops, pk = d->hPackets, calls = d->pCalls, en = d->pEnabledCalls;
             snprintf(line, sizeof(line),
-                "%02d:%02d:%02d on=%ld vol=%.0f%% | helper loops/s=%ld maxgap=%.1fms src=%ld pkts/s=%ld fill=%.1fms min=%.1fms underruns=%ld catchups=%ld | "
-                "mic calls/s=%ld active/s=%ld block=%ld sr=%.0f avail=%.1fms min=%.1fms ratio=%.6f underruns=%ld resyncs=%ld | discord=%ld | %s\r\n",
+                "%02d:%02d:%02d on=%ld vol=%.0f%% | helper loops/s=%ld maxgap=%.1fms src=%ld pkts/s=%ld fill=%.1fms min=%.1fms underruns=%ld jumps=%ld reserve=%.1fms capture=%.1fms | "
+                "mic calls/s=%ld active/s=%ld block=%ld sr=%.0f avail=%.1fms min=%.1fms ratio=%.6f underruns=%ld jumps=%ld reserve=%.1fms | discord=%ld | %s\r\n",
                 tm.wHour, tm.wMinute, tm.wSecond, (long)d->enabled, d->volume * 100.f,
                 (long)(loops - prevLoops), d->hMaxGapUs / 1000.0, (long)d->hSrcCount, (long)(pk - prevPk), d->hFillMs, d->hFillMinMs,
-                (long)d->hUnderruns, (long)d->hCatchups,
+                (long)d->hUnderruns, (long)d->hJumps, d->hMarginMs, d->hAgeMs,
                 (long)(calls - prevCalls), (long)(en - prevEn), (long)d->pBlock, d->pSr, d->pAvailMs,
-                d->pAvailMinMs > 1e8f ? -1.f : d->pAvailMinMs, d->pRatio, (long)d->pUnderruns, (long)d->pResyncs, (long)d->dState,
+                d->pAvailMinMs > 1e8f ? -1.f : d->pAvailMinMs, d->pRatio, (long)d->pUnderruns, (long)d->pJumps, d->pMarginMs, (long)d->dState,
                 (const char*)d->capturing);
             prevLoops = loops; prevPk = pk; prevCalls = calls; prevEn = en;
             d->hMaxGapUs = 0;
@@ -1439,11 +1694,13 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
 
         {
             ULONGLONG t = GetTickCount64();
-            bool feature = regGet(L"DiscordAuto") != L"0";
+            if (t - lastReg >= 200) { lastReg = t; feature = regGet(L"DiscordAuto") != L"0"; }
             if (st.enabled && buf.sh->peak > 0.003f) lastMusic = t;          // music above -50 dBFS
-            discWant = feature && st.enabled && lastMusic && t - lastMusic < 4000;
+            discReady = feature && st.enabled;
+            discWant = discReady && lastMusic && t - lastMusic < 4000;
         }
-        if (now - lastIni >= 200) {
+        if (g_reload || now - lastIni >= 100) {
+            g_reload = false;
             lastIni = now;
             if (!g_recBusy && GetFileAttributesW(kRecReq) != INVALID_FILE_ATTRIBUTES) {
                 DeleteFileW(kRecReq);
@@ -1463,31 +1720,21 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             if (g_trayState != (st.enabled ? 1 : 0)) trayShow(st.enabled, NIM_MODIFY);
         }
 
-        if (lastScan == 0 || now - lastScan >= 2000) {
+        if (lastScan == 0 || now - lastScan >= 1000) {
             lastScan = now ? now : 1;
             // slow work happens here, away from the audio thread
-            auto ps = snapshot();
-            std::set<std::wstring> targets;
-            if (st.whitelistMode) {
-                for (auto& e : st.white) targets.insert(e);
-            } else {
-                for (auto& e : audioApps())
-                    if (std::find(st.black.begin(), st.black.end(), e) == st.black.end() && e.rfind(L"discord", 0) != 0)
-                        targets.insert(e);
-            }
-            std::vector<std::shared_ptr<Source>> cur;
+            watch->refresh();
+            const auto ps = snapshot();
+            std::vector<std::shared_ptr<Source>> cur, keep;
             { std::lock_guard<std::mutex> g(hs.lock); cur = hs.srcs; }
-            std::vector<std::shared_ptr<Source>> keep;
-            for (auto& s : cur)
-                if (!s->dead && targets.count(s->exe) && processAlive(s->pid)) keep.push_back(s);
-            for (auto& e : targets) {
-                bool have = false;
-                for (auto& s : keep) if (s->exe == e) { have = true; break; }
-                if (have) continue;
-                DWORD pid = findRootPid(ps, e);
-                if (!pid) continue;
+            std::set<DWORD> now_;
+            for (auto& s : cur) if (!s->dead && processAlive(s->pid)) now_.insert(s->pid);
+            const std::set<DWORD> targets = captureTargets(ps, st, audioPids(), now_);
+            for (auto& s : cur) if (now_.count(s->pid) && targets.count(s->pid)) keep.push_back(s);
+            for (DWORD pid : targets) {
+                if (std::any_of(keep.begin(), keep.end(), [&](auto& s) { return s->pid == pid; })) continue;
                 auto s = std::make_shared<Source>();
-                s->exe = e;
+                for (auto& p : ps) if (p.pid == pid) s->exe = p.exe;
                 s->pid = pid;
                 s->evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 if (SUCCEEDED(openLoopback(pid, s->evt, &s->client, &s->cap, &s->isFloat))) keep.push_back(s);
@@ -1496,7 +1743,9 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             cur.clear(); // dropped sources are released here, outside the audio thread
 
             std::string names;
+            std::set<std::wstring> shown;
             for (auto& s : keep) {
+                if (!shown.insert(s->exe).second) continue;
                 char b[MAX_PATH * 3] = "";
                 WideCharToMultiByte(CP_UTF8, 0, s->exe.c_str(), -1, b, sizeof(b), nullptr, nullptr);
                 if (!names.empty()) names += ", ";
@@ -1506,7 +1755,7 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
             memcpy((void*)buf.sh->capturing, names.c_str(), names.size() + 1);
         }
 
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+        if (MsgWaitForMultipleObjects(1, &g_wake, FALSE, 20, QS_ALLINPUT) == WAIT_OBJECT_0) lastScan = 0; // an app starts to play
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&m);
@@ -1514,6 +1763,8 @@ extern "C" __declspec(dllexport) void CALLBACK MicMixHelper(HWND, HINSTANCE, LPS
         }
     }
 
+    watch->stop();
+    watch->Release(); // g_wake stays: a last notification may still be on its way
     discQuit = true;
     discord.join();
     hs.quit = true;
@@ -1575,6 +1826,7 @@ struct Panel {
     bool capOk = false, micOk = false;
     std::wstring capText;
     LONG discState = -1;
+    int delayMs = 0;     // what MicMix adds to the music, 0 = not measured (OFF or mic not in use)
     bool discAuto = true;
 
     // layout
@@ -1742,8 +1994,10 @@ struct Panel {
         }
         LONG dsNow = buf.sh ? buf.sh->dState : 0;
         if (dsNow != discState) { discState = dsNow; InvalidateRect(wnd, &rDiscStatus, FALSE); }
-        if (cap != capText || mic != micOk || capNow != capOk) {
-            capText = cap; micOk = mic; capOk = capNow;
+        const float dl = helper && mic && capNow && st.enabled ? buf.sh->hFillMs + buf.sh->pAvailMs : 0.f;
+        const int ms = dl > 0.f && dl < 1000.f ? (std::fabs(dl - delayMs) < 1.f ? delayMs : (int)std::lround(dl)) : 0;
+        if (cap != capText || mic != micOk || capNow != capOk || ms != delayMs) {
+            capText = cap; micOk = mic; capOk = capNow; delayMs = ms;
             InvalidateRect(wnd, &rStatus, FALSE);
         }
     }
@@ -1837,7 +2091,7 @@ struct Panel {
             ui::text(g, capText, s1, fSmall, ui::TEXT);
             ui::fillCircle(g, rStatus.left + 300.f, cy, 4.f, micOk ? ui::ON : ui::CARD2);
             RECT s2 = {rStatus.left + 309, rStatus.top, rStatus.right, rStatus.bottom};
-            ui::text(g, micOk ? L"Mic in use" : L"Mic not in use", s2, fSmall, micOk ? ui::TEXT : ui::SUB);
+            ui::text(g, !micOk ? L"Mic not in use" : delayMs ? L"Mic in use \u00B7 delay " + std::to_wstring(delayMs) + L" ms" : L"Mic in use", s2, fSmall, micOk ? ui::TEXT : ui::SUB);
             const wchar_t* ds = L"Discord: ready \u00B7 use the Custom or Studio profile, not Voice Isolation";
             COLORREF dc = ui::CARD2;
             switch (discState) {
@@ -2084,9 +2338,8 @@ struct Plugin {
     AEffect fx;
     double sr = 48000.0;
     SharedFile buf;
-    double readPos = 0.0, ratio = 1.0, availAvg = 0.0;
-    float gain = 0.f, last = 0.f;
-    bool synced = false, primed = false;
+    Reader<1> music;
+    double availAvg = 0.0;
     Panel* panel = nullptr;
     float voiceEnv = 0.f, duck = 1.f;
     int64_t duckHold = 0;
@@ -2127,94 +2380,56 @@ struct Plugin {
         }
 
         const bool on = alive(&sh->helperTick) && sh->enabled;
-        const uint32_t cap = CAP_FRAMES;
-        const double src = SR;
-        const double target = src * 0.025;                     // 25 ms cushion
         const LONG64 w = load64(&sh->writePos);
-
-        if (on) {
-            double avail = (double)w - readPos;
-            if (stats) {
-                InterlockedIncrement(&sh->pEnabledCalls);
-                sh->pBlock = n;
-                sh->pSr = (float)sr;
-            }
-            if (!synced || avail < 0 || avail > src * 0.4 || avail > cap / 2) {
-                if (synced && stats) InterlockedIncrement(&sh->pResyncs);
-                readPos = std::max(0.0, (double)w - target);
-                avail = (double)w - readPos;
-                availAvg = avail;
-                synced = true;
-                primed = true;
-                ratio = src / sr;
-            }
-            double blk = (double)n / sr;
-            availAvg += (avail - availAvg) * std::min(1.0, blk / 0.5);
-            double err = (availAvg - target) / target;
-            double want = (src / sr) * (1.0 + std::max(-0.002, std::min(0.002, err * 0.0015)));
-            ratio += (want - ratio) * std::min(1.0, blk / 1.0);
-            if (!primed && avail >= target * 0.75) primed = true;
-            if (stats) {
-                sh->pAvailMs = (float)(availAvg * 1000.0 / src);
-                float am = (float)(avail * 1000.0 / src);
-                if (am < sh->pAvailMinMs) sh->pAvailMinMs = am;
-                sh->pRatio = (float)ratio;
-            }
-        } else {
-            synced = false;
-        }
-
         float vol = sh->volume;
         if (!(vol >= 0.f && vol <= 2.f)) vol = 1.f; // also catches NaN
         const float* d = sh->data;
-        const float gIn = (float)(1.0 - std::exp(-1.0 / (0.005 * sr)));   // music fade in 5 ms
-        const float gOut = (float)std::exp(-1.0 / (0.002 * sr));          // music fade out 2 ms
+        const double base = SR / sr;
+        // OFF, or a helper that restarted: next time, start again from the newest sound
+        if (!on || music.pos > (double)w || (double)w - music.pos > SR * 0.4) music.reset();
+        if (on && stats) {
+            const double avail = (double)w - music.pos;
+            InterlockedIncrement(&sh->pEnabledCalls);
+            sh->pBlock = n;
+            sh->pSr = (float)sr;
+            if (avail >= 0 && avail < SR * 0.4) {
+                availAvg += (avail - availAvg) * std::min(1.0, (double)n / sr / 0.5);
+                sh->pAvailMs = (float)(availAvg * 1000.0 / SR);
+                sh->pAvailMinMs = std::min((float)sh->pAvailMinMs, (float)(avail * 1000.0 / SR));
+            }
+        }
         const float envRel = (float)std::exp(-1.0 / (0.03 * sr));         // level follower 30 ms
         const float duckThr = 0.008f;                                     // voice above -42 dBFS ducks the music
         const float duckDepth = 0.4f;                                     // -8 dB
-        const int64_t duckHoldLen = (int64_t)(0.3 * sr);
+        const int64_t duckHoldLen = (int64_t)(0.25 * sr);
         const float dAtk = (float)(1.0 - std::exp(-1.0 / (0.04 * sr)));  // duck in 40 ms
-        const float dRel = (float)(1.0 - std::exp(-1.0 / (0.6 * sr)));   // recover in 600 ms
+        const float dRel = (float)(1.0 - std::exp(-1.0 / (0.3 * sr)));   // recover in 300 ms
 
         float* o = out[0];
-        for (int32_t i = 0; i < n; i++) {
-            float music = 0.f;
-            if (on) {
-                int64_t k = (int64_t)readPos;
-                bool ok = primed && k >= SincTable::HALF && k + SincTable::HALF < w &&
-                          k - SincTable::HALF > w - (int64_t)cap + 64;
-                if (ok) {
-                    float t = (float)(readPos - (double)k);
-                    float m = sincAt([&](int j) { size_t q = (size_t)((k + j) % cap) * 2; return 0.5f * (d[q] + d[q + 1]); }, t);
-                    last = std::isfinite(m) ? m * vol : 0.f;
-                    readPos += ratio;
-                    gain += (1.f - gain) * gIn;
-                } else {
-                    if (primed && stats) InterlockedIncrement(&sh->pUnderruns);
-                    primed = false;
-                    gain *= gOut;
+        const LONG64 ring = CAP_FRAMES;
+        // the oldest 10 ms are left alone: the helper may be writing there
+        const LONG64 end = on ? w : 0, begin = std::max<LONG64>(0, end - ring + SR / 100);
+        music.read(begin, end, (size_t)n, base, SR * 0.003,
+            [&](int64_t k, int) { const float* q = d + (size_t)(k % ring) * 2; return 0.5f * (q[0] + q[1]); },
+            [&](size_t i, const float* s, float g) {
+                const float voice = o[i];
+                voiceEnv = std::max(std::fabs(voice), voiceEnv * envRel);
+                if (voiceEnv < 1e-9f) voiceEnv = 0.f; // a muted mic left it in denormals forever
+                // ducking: music dips 8 dB while you talk, comes back smoothly (only the music is affected)
+                if (voiceEnv > duckThr) duckHold = duckHoldLen;
+                else if (duckHold > 0) duckHold--;
+                const float dt = duckHold > 0 ? duckDepth : 1.f;
+                duck += (dt - duck) * (dt < duck ? dAtk : dRel);
+                // the voice is never altered or delayed: without music the mic is bit-exact,
+                // with music it is a plain sum, limited only if the sum itself would clip
+                const float m = s[0] * g * duck * vol;
+                if (m != 0.f) {
+                    const float y = voice + m;
+                    o[i] = std::fabs(y) > 0.85f ? softClip(y) : y;
                 }
-            } else {
-                gain *= gOut;
-            }
-            float voice = o[i];
-            voiceEnv = std::max(std::fabs(voice), voiceEnv * envRel);
-            if (voiceEnv < 1e-9f) voiceEnv = 0.f; // a muted mic left it in denormals forever
-            // ducking: music dips 8 dB while you talk, comes back smoothly (only the music is affected)
-            if (voiceEnv > duckThr) duckHold = duckHoldLen;
-            else if (duckHold > 0) duckHold--;
-            float dt = duckHold > 0 ? duckDepth : 1.f;
-            duck += (dt - duck) * (dt < duck ? dAtk : dRel);
-            if (gain < 1e-6f) gain = 0.f; // fully faded: exact zero, no denormals
-            music = last * gain * duck;
-
-            // the voice is never altered: without music the mic is bit-exact,
-            // with music it is a plain sum, limited only if the sum itself would clip
-            if (music != 0.f) {
-                float y = voice + music;
-                o[i] = std::fabs(y) > 0.85f ? softClip(y) : y;
-            }
-        }
+            });
+        if (stats) { sh->pMarginMs = (float)(music.cushion.margin * 1000.0 / SR); sh->pRatio = (float)(1.0 + music.cushion.trim);
+                     sh->pUnderruns = music.holes; sh->pJumps = music.jumps; }
     }
 };
 
@@ -2227,10 +2442,10 @@ static intptr_t dispatcher(AEffect* e, int32_t op, int32_t, intptr_t, void* ptr,
         return 1;
     case effSetSampleRate:
         if (opt > 0) p->sr = opt;
-        p->synced = false;
+        p->music.reset();
         return 0;
     case effMainsChanged:
-        p->synced = false;
+        p->music.reset();
         return 0;
     case effEditGetRect:
         if (ptr) *(ERect**)ptr = &g_rect;
@@ -2249,7 +2464,7 @@ static intptr_t dispatcher(AEffect* e, int32_t op, int32_t, intptr_t, void* ptr,
         if (ptr) strcpy((char*)ptr, "MicMix");
         return 1;
     case effGetVendorVersion:
-        return 2000;
+        return 2100;
     case effGetVstVersion:
         return 2400;
     case effGetPlugCategory:
@@ -2277,7 +2492,7 @@ extern "C" __declspec(dllexport) AEffect* VSTPluginMain(audioMasterCallback) {
     fx.ioRatio = 1.f;
     fx.object = p;
     fx.uniqueID = ('M' << 24) | ('M' << 16) | ('x' << 8) | '2';
-    fx.version = 2000;
+    fx.version = 2100;
     fx.processReplacing = processReplacing;
     if (g_inAudioEngine) {
         SincTable::get(); // built here, not in the first audio block that carries music

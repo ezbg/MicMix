@@ -41,6 +41,7 @@ You need Windows 10 (version 2004 or later) or Windows 11, and Equalizer APO on 
 - **Same volume for every track**: loud or quiet songs sit at the same background level.
 - **Your voice first**: the music dips while you talk, then comes back.
 - An app shows up in the list once it has played sound.
+- **No delay on your voice**, and as little as your PC allows on the music: the panel shows it live, next to *Mic in use*.
 
 ## More
 
@@ -68,7 +69,7 @@ Discord's voice detection cuts instrumental music (it only lets speech through).
 3. Paste both into the MicMix panel and keep *Discord: open the mic automatically while music plays* on.
 4. The first time music plays, Discord asks you to authorize MicMix. Click **Authorize** once.
 
-While music plays, MicMix switches voice activity to a manual threshold of -100 dB through Discord's local RPC. Before opening the mic it saves your own voice-activity settings, and when the music stops for 4 s (or MicMix is OFF) it writes them back. If a session ends abruptly (crash, shutdown), the restore runs automatically next time. Credentials and tokens are stored in clear text in `HKCU\Software\MicMix`: any program running under your Windows account can read them.
+While music plays, MicMix switches voice activity to a manual threshold of -100 dB through Discord's local RPC. It stays connected in advance, so this is immediate, and it changes nothing if your own threshold is already -75 dB or lower with noise suppression and echo cancellation off. Before opening the mic it saves your own voice-activity settings, and when the music stops for 4 s (or MicMix is OFF) it writes them back. If a session ends abruptly (crash, shutdown), the restore runs automatically next time. Credentials and tokens are stored in clear text in `HKCU\Software\MicMix`: any program running under your Windows account can read them.
 
 </details>
 
@@ -90,9 +91,11 @@ While music plays, MicMix switches voice activity to a manual threshold of -100 
 - **Blacklist mode**: every app playing sound is sent, except the ones you exclude. Discord is always excluded, so there is no echo.
 - **One click ON/OFF** from a tray icon, without opening anything.
 - Automatic loudness normalisation (ITU-R BS.1770 / EBU R128 K-weighting): every track sits at the same background level (-26 LUFS), loud masters or quiet ones.
-- Automatic ducking: the music dips 8 dB while you talk and comes back smoothly.
+- Automatic ducking: the music dips 8 dB while you talk and comes back in about half a second.
+- Adaptive delay: the audio reserve starts at 4 ms, grows only if your PC is irregular, and a late buffer is skipped forward instead of staying late. In simulation with real timings: 30 ms from app to mic, 49 ms before (10 ms of it is the Windows packet itself).
+- An app is captured the moment it opens a sound session. Games started by Steam are captured once, and a blacklisted game stays out even if Steam launched it.
 - Level slider (100 % = calibrated level) and level meter.
-- Clean audio path: 32-bit float capture, 16-tap Kaiser-windowed sinc resampling with slow clock-drift correction (measured THD+N below -110 dB) (no clicks or dropouts), short fades on start/stop, and a soft limiter instead of hard clipping.
+- Clean audio path: 32-bit float capture, 16-tap Kaiser-windowed sinc resampling with slow clock-drift correction (measured THD+N below -110 dB), short fades on start/stop, and a soft limiter instead of hard clipping.
 - No echo of voice chat: only the chosen apps are captured, never the whole output.
 - Starts with Windows, runs hidden.
 - Built-in diagnostics log (`C:\ProgramData\MicMix\diag.log`).
@@ -109,8 +112,8 @@ While music plays, MicMix switches voice activity to a manual threshold of -100 
 ```
 
 - The **panel** runs inside the Equalizer APO Editor. It saves settings to `C:\ProgramData\MicMix\settings2.ini` and starts the helper.
-- The **helper** is the same DLL run through `rundll32` in your session. It captures the chosen apps with the Windows process loopback API (no virtual device), mixes them at 48 kHz and writes them to `C:\ProgramData\MicMix\micmix3.buf`. It also shows the tray icon and is added to `HKCU\...\Run` as `MicMixHelper`.
-- The **plugin** instance that runs inside the Windows audio engine (`audiodg.exe`) reads that buffer and adds it to the mic signal, with about 40 ms of latency.
+- The **helper** is the same DLL run through `rundll32` in your session. It captures the chosen apps with the Windows process loopback API (no virtual device), mixes them at 48 kHz every millisecond and writes them to `C:\ProgramData\MicMix\micmix3.buf`. It also shows the tray icon and is added to `HKCU\...\Run` as `MicMixHelper`.
+- The **plugin** instance that runs inside the Windows audio engine (`audiodg.exe`) reads that buffer and adds it to the mic signal, with about 20 ms of reserve in total. Your voice goes straight through.
 
 </details>
 
@@ -126,7 +129,7 @@ From Linux with MinGW-w64:
 
 The code is a single file (`src/MicMixAPO.cpp`) with a minimal VST2 interface written from scratch, so no SDK is needed.
 
-`sh tests/run.sh` compiles the audio code natively on Linux with AddressSanitizer and UndefinedBehaviorSanitizer, and runs it on synthetic signals (silence, full scale, NaN, odd block sizes, several sample rates).
+`sh tests/run.sh` compiles the audio code natively on Linux with AddressSanitizer and UndefinedBehaviorSanitizer, and runs it on synthetic signals (silence, full scale, NaN, odd block sizes, several sample rates). It also measures the delay on simulated Windows timings, frozen PC included.
 
 </details>
 

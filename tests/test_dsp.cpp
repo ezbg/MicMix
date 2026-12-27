@@ -1,39 +1,13 @@
 // Runs the real audio code of MicMixAPO.cpp (extracted by run.sh) on synthetic signals, without Windows.
-#include <algorithm>
-#include <atomic>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <limits>
-#include <vector>
-typedef long long LONG64; typedef int LONG; typedef unsigned DWORD; typedef void* HANDLE; typedef void* LPVOID;
-#define WINAPI
-#define TRUE 1
-#define FALSE 0
-#define INFINITE 0xffffffffu
-#define WAIT_TIMEOUT 258
-static uint64_t g_now = 100000;
-static uint64_t GetTickCount64() { return g_now; }
-static void InterlockedIncrement(volatile LONG* p) { *p = *p + 1; }
-static void InterlockedExchange64(volatile LONG64* p, LONG64 v) { *p = v; }
-static HANDLE CreateEventW(void*, int, int, void*) { return nullptr; }
-static HANDLE CreateThread(void*, int, DWORD (*)(LPVOID), void*, int, void*) { return nullptr; }
-static void SetEvent(HANDLE) {} static void CloseHandle(HANDLE) {}
-static DWORD WaitForSingleObject(HANDLE, DWORD) { return 0; }
-static bool g_inAudioEngine = true;
-struct AEffect { int unused; }; struct Panel;
-#include "shared.inc"
-struct SharedFile { MMShared* sh = nullptr; bool writable = true; bool open(bool, bool) { return false; } };
-#include "alive.inc"
-#include "dsp.inc"
-#include "plugin.inc"
+#include "host.h"
+#include <map>
+#include <set>
+#include <string>
+#include <cwctype>
+#include "tree.inc"
 
 static int fails = 0;
 static void check(const char* name, bool ok) { printf("  %s  %s\n", ok ? "ok  " : "FAIL", name); fails += !ok; }
-static unsigned seed = 1;
-static float rnd() { seed = seed * 1664525u + 1013904223u; return (float)(int32_t)seed / 2147483648.f; }
 static const float nan_ = std::numeric_limits<float>::quiet_NaN(), inf_ = std::numeric_limits<float>::infinity();
 
 int main() {
@@ -98,6 +72,38 @@ int main() {
         }
         printf("        loudness measured %.1f LUFS, gain %.1f dB\n", n.loudness, n.gainDb);
         check("one NaN and one Inf from an app: output finite, levelling still works", finite && std::fabs(n.loudness + n.gainDb + 26) < 1); }
+    // ---- which processes are captured
+    {   typedef std::set<DWORD> Set;
+        std::vector<ProcInfo> ps = {
+            {1, 0, L"explorer.exe", 10}, {10, 1, L"steam.exe", 20}, {11, 10, L"steamwebhelper.exe", 21}, {12, 10, L"game.exe", 30},
+            {20, 1, L"brave.exe", 40}, {21, 20, L"brave.exe", 41}, {22, 20, L"brave.exe", 42}, {23, 20, L"brave_crashpad_handler.exe", 41},
+            {30, 1, L"discord.exe", 50}, {31, 30, L"discord.exe", 51}, {40, 2, L"svchost.exe", 5}, {50, 21, L"late.exe", 15}};
+        Settings b; b.whitelistMode = false; b.black = {L"discord.exe"};
+        Settings w; w.white = {L"brave.exe"};
+        check("Steam and its game: captured once", captureTargets(ps, b, {10, 12}, {}) == Set({10}));
+        check("game alone playing: only the game", captureTargets(ps, b, {12}, {}) == Set({12}));
+        check("Discord and 'Listen to this device' are never captured", captureTargets(ps, b, {31, 40, 22}, {}) == Set({20}));
+        check("Explorer plays a sound while Discord talks: Explorer is skipped, Brave is kept", captureTargets(ps, b, {1, 31, 22}, {}) == Set({20}));
+        check("paused app stays captured", captureTargets(ps, b, {}, {20}) == Set({20}));
+        check("whitelist: Brave is ready before its first sound", captureTargets(ps, w, {}, {}) == Set({20}));
+        check("recycled parent id is not a parent (late.exe is older than its 'parent')", captureTargets(ps, b, {21, 50}, {}) == Set({20, 50}));
+        b.black.push_back(L"game.exe");
+        check("blacklisted game launched by Steam: Steam's own sound only", captureTargets(ps, b, {11, 12}, {10}) == Set({11}));
+        check("blacklisted game playing, sound from steam.exe itself: dropped, the blacklist wins", captureTargets(ps, b, {10, 12}, {10}).empty());
+        ps.push_back({32, 22, L"discord.exe", 60}); // Discord opened from a link in Brave
+        check("Discord launched by Brave: its voices are not captured", captureTargets(ps, w, {21, 32}, {20}) == Set({21}));
+        ps = {{1, 2, L"brave.exe", 0}, {2, 1, L"brave.exe", 0}};
+        check("processes that claim to be each other's parent: no endless loop", captureTargets(ps, w, {1}, {}).size() <= 1); }
+    // ---- 20 minutes of an irregular helper: the reserve adapts, and shrinking it never causes a hole
+    {   Reader<1> r; int64_t end = 48000; double t = 0; long early = 0; unsigned s = 3;
+        for (int b = 0; b < 120000; b++) {
+            t += 480; s = s * 1664525u + 1013904223u;
+            const double lag = (s >> 16) % 100 / 100.0 * 150 + ((s >> 8) % 400 == 0 ? 120 : 0); // up to 3 ms late, 5.6 ms sometimes
+            end = std::max(end, (int64_t)(48000 + t - lag));
+            r.read(end > 90000 ? end - 90000 : 0, end, 480, 1.0, 144, [](int64_t, int) { return 0.1f; }, [](size_t, const float*, float) {});
+            if (b == 12000) early = r.holes; }
+        printf("        reserve settled at %.1f ms, holes %ld (first 2 minutes: %ld), skips %ld\n", r.cushion.margin / 48, r.holes, early, r.jumps);
+        check("20 minutes: no hole once the reserve has settled", r.holes - early == 0 && r.jumps == 0); }
     printf("%d failure(s)\n", fails);
     return fails != 0;
 }
