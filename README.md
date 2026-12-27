@@ -147,5 +147,5 @@ The code is a single file (`src/MicMixAPO.cpp`) with a minimal VST2 interface wr
 ---
 
 <div align="center">
-  <sub>Found a bug or have an idea? <a href="https://github.com/ezbg/MicMix/issues">Open an issue</a> · Goes well with <a href="https://github.com/ezbg/DiscordAGC">DiscordAGC</a> · <a href="LICENSE">MIT License</a></sub>
+  <sub>Found a bug or have an idea? <a href="https://github.com/ezbg/MicMix/issues">Open an issue</a> · Goes well with <a href="https://github.com/ezbg/DiscordAGC">DiscordAGC</a> · <a href="LICENSE">PolyForm Strict License</a></sub>
 </div>
